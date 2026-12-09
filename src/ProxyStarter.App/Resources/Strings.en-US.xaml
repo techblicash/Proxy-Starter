@@ -224,7 +224,6 @@
     <sys:String x:Key="Text_EditVpnProfile">Edit VPN Profile</sys:String>
     <sys:String x:Key="Text_VpnProtocol">Protocol</sys:String>
     <sys:String x:Key="Text_VpnServer">Server / Gateway</sys:String>
-    <sys:String x:Key="Text_Port">Port</sys:String>
     <sys:String x:Key="Text_VpnOpenConnectSubProtocol">OpenConnect Gateway Protocol</sys:String>
     <sys:String x:Key="Text_VpnRealmOrGroup">Virtual Site / Auth Group (Optional)</sys:String>
     <sys:String x:Key="Text_VpnUsername">Username</sys:String>

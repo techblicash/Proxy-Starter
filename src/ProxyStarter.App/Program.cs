@@ -18,15 +18,33 @@ public static class Program
             CrashLogger.Log(ex, "Startup: Velopack");
         }
 
-        using var singleInstance = SingleInstanceService.Acquire(args);
-        if (!singleInstance.IsPrimaryInstance)
+        try
         {
-            singleInstance.NotifyExistingInstance();
-            return;
-        }
+            using var singleInstance = SingleInstanceService.Acquire(args);
+            if (!singleInstance.IsPrimaryInstance)
+            {
+                singleInstance.NotifyExistingInstance();
+                return;
+            }
 
-        var app = new App(singleInstance);
-        app.InitializeComponent();
-        app.Run();
+            var app = new App(singleInstance);
+            app.InitializeComponent();
+            app.Run();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "Program.Main: Fatal startup error");
+            try
+            {
+                System.Windows.MessageBox.Show(
+                    $"Proxy Starter failed to start:\n\n{ex.Message}",
+                    "Proxy Starter",
+                    System.Windows.MessageBoxButton.OK,
+                    System.Windows.MessageBoxImage.Error);
+            }
+            catch
+            {
+            }
+        }
     }
 }

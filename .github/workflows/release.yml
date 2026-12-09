@@ -61,6 +61,7 @@ jobs:
             --packVersion "${{ steps.meta.outputs.version }}" `
             --packDir artifacts/publish `
             --mainExe ProxyStarter.App.exe `
+            --runtime win-x64 `
             --icon src/ProxyStarter.App/ProxyStarter.ico `
             --packTitle "Proxy Starter" `
             --outputDir artifacts/releases

@@ -224,7 +224,6 @@
     <sys:String x:Key="Text_EditVpnProfile">编辑 VPN 配置</sys:String>
     <sys:String x:Key="Text_VpnProtocol">VPN 协议</sys:String>
     <sys:String x:Key="Text_VpnServer">服务器 / 网关地址</sys:String>
-    <sys:String x:Key="Text_Port">端口</sys:String>
     <sys:String x:Key="Text_VpnOpenConnectSubProtocol">OpenConnect 网关子协议</sys:String>
     <sys:String x:Key="Text_VpnRealmOrGroup">虚拟站点 / 认证组（可选）</sys:String>
     <sys:String x:Key="Text_VpnUsername">用户名</sys:String>
