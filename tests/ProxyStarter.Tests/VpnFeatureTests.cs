@@ -1,0 +1,328 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using ProxyStarter.App.Helpers;
+using ProxyStarter.App.Models;
+using ProxyStarter.App.Services;
+using Xunit;
+
+namespace ProxyStarter.Tests;
+
+public sealed class VpnFeatureTests
+{
+    [Fact]
+    public void BuildPolicy_AndMihomoLeadingRules_WireGuardRoutesIntranetToVpnAndBypassesGateway()
+    {
+        var profile = new VpnProfile
+        {
+            Name = "Corp WG",
+            Protocol = VpnProtocolType.WireGuard,
+            Server = "vpn.corp.example.com",
+            Port = 51820,
+            WireGuardPeerPublicKey = "peer-pub-key",
+            WireGuardLocalAddress = "10.66.0.2/32",
+            SplitTunnelOnly = true,
+            RouteDomains = "*.corp.local\nfull:git.company.com\nkeyword:intranet",
+            RouteCidrs = "10.0.0.0/8\n192.168.100.5\nfd00::/8",
+            DnsServers = "10.0.0.53"
+        };
+        profile.SetWireGuardPrivateKey("client-priv-key");
+
+        var policy = VpnRoutingService.BuildPolicy(profile);
+        var rules = VpnRoutingService.BuildMihomoLeadingRules(policy);
+
+        Assert.Equal("DOMAIN,vpn.corp.example.com,DIRECT", rules[0]);
+        Assert.Contains("DOMAIN,git.company.com,VPN", rules);
+        Assert.Contains("DOMAIN-SUFFIX,corp.local,VPN", rules);
+        Assert.Contains("DOMAIN-KEYWORD,intranet,VPN", rules);
+        Assert.Contains("IP-CIDR,10.0.0.0/8,VPN,no-resolve", rules);
+        Assert.Contains("IP-CIDR,192.168.100.5/32,VPN,no-resolve", rules);
+        Assert.Contains("IP-CIDR6,fd00::/8,VPN,no-resolve", rules);
+
+        Assert.True(VpnRoutingService.TryBuildMihomoWireGuardProxy(policy, out var wgProxy));
+        Assert.Equal("VPN", wgProxy["name"]);
+        Assert.Equal("wireguard", wgProxy["type"]);
+        Assert.Equal("10.66.0.2", wgProxy["ip"]);
+        Assert.Equal("client-priv-key", wgProxy["private-key"]);
+        Assert.Equal("peer-pub-key", wgProxy["public-key"]);
+    }
+
+    [Fact]
+    public void ApplyMihomoDnsAndTunCoexistence_ArraySslExcludesSubnetsFromTunAndSetsNameserverPolicy()
+    {
+        var profile = new VpnProfile
+        {
+            Name = "MotionPro Office",
+            Protocol = VpnProtocolType.ArraySsl,
+            Server = "203.0.113.10",
+            Port = 443,
+            SplitTunnelOnly = true,
+            RouteDomains = "*.office.local\nfull:oa.office.com",
+            RouteCidrs = "10.20.0.0/16\n172.16.0.0/12",
+            DnsServers = "10.20.0.53"
+        };
+
+        var policy = VpnRoutingService.BuildPolicy(profile);
+        var rules = VpnRoutingService.BuildMihomoLeadingRules(policy);
+
+        Assert.Equal("IP-CIDR,203.0.113.10/32,DIRECT,no-resolve", rules[0]);
+        Assert.Contains("DOMAIN-SUFFIX,office.local,DIRECT", rules);
+        Assert.Contains("IP-CIDR,10.20.0.0/16,DIRECT,no-resolve", rules);
+
+        var dns = new Dictionary<string, object>();
+        var tun = new Dictionary<string, object> { ["enable"] = true };
+        VpnRoutingService.ApplyMihomoDnsAndTunCoexistence(dns, tun, policy);
+
+        var fakeIpFilter = Assert.IsType<string[]>(dns["fake-ip-filter"]);
+        Assert.Contains("+.office.local", fakeIpFilter);
+        Assert.Contains("oa.office.com", fakeIpFilter);
+
+        var nsPolicy = Assert.IsType<Dictionary<string, object>>(dns["nameserver-policy"]);
+        Assert.Equal("10.20.0.53", nsPolicy["+.office.local"]);
+        Assert.Equal("10.20.0.53", nsPolicy["oa.office.com"]);
+
+        var excludes = Assert.IsType<string[]>(tun["route-exclude-address"]);
+        Assert.Contains("203.0.113.10/32", excludes);
+        Assert.Contains("10.20.0.0/16", excludes);
+        Assert.Contains("172.16.0.0/12", excludes);
+    }
+
+    [Fact]
+    public void SingBoxCoexistence_WireGuardAndOsAdapter_GeneratesExpectedOutboundsRoutesDnsAndTunExcludes()
+    {
+        var wgProfile = new VpnProfile
+        {
+            Name = "WG Lab",
+            Protocol = VpnProtocolType.WireGuard,
+            Server = "wg.lab.internal",
+            Port = 51820,
+            WireGuardPeerPublicKey = "peer-pub",
+            WireGuardLocalAddress = "10.88.0.2/32",
+            WireGuardReserved = "1,2,3",
+            RouteDomains = "*.lab.local",
+            RouteCidrs = "10.88.0.0/16",
+            DnsServers = "10.88.0.1"
+        };
+        wgProfile.SetWireGuardPrivateKey("priv-key");
+
+        var wgPolicy = VpnRoutingService.BuildPolicy(wgProfile);
+        Assert.True(VpnRoutingService.TryBuildSingBoxWireGuardOutbound(wgPolicy, out var wgOutbound));
+        Assert.Equal("wireguard", wgOutbound["type"]);
+        Assert.Equal("vpn", wgOutbound["tag"]);
+        Assert.Equal(new[] { 1, 2, 3 }, (int[])wgOutbound["reserved"]);
+
+        var wgRules = VpnRoutingService.BuildSingBoxLeadingRouteRules(wgPolicy, VpnRoutingService.SingBoxVpnOutboundTag);
+        Assert.Equal("direct", wgRules[0]["outbound"]);
+        Assert.Equal("vpn", wgRules[1]["outbound"]);
+        Assert.Equal("vpn", wgRules[2]["outbound"]);
+
+        var sstpProfile = new VpnProfile
+        {
+            Name = "Office SSTP",
+            Protocol = VpnProtocolType.Sstp,
+            Server = "sstp.corp.example.com",
+            AdapterName = "ProxyStarter-Office SSTP",
+            RouteDomains = "*.corp.local",
+            RouteCidrs = "10.10.0.0/16",
+            DnsServers = "10.10.0.53"
+        };
+        var sstpPolicy = VpnRoutingService.BuildPolicy(sstpProfile);
+        var directOutbound = VpnRoutingService.BuildSingBoxVpnDirectOutbound(sstpPolicy);
+        Assert.Equal("vpn-direct", directOutbound["tag"]);
+        Assert.Equal("ProxyStarter-Office SSTP", directOutbound["bind_interface"]);
+
+        var settings = new AppSettings { MixedPort = 7890, TunEnabled = true };
+        var inbounds = SingBoxConfigWriter.BuildInbounds(settings, sstpPolicy);
+        var tun = Assert.Single(inbounds, item => Equals(item["type"], "tun"));
+        var routeExcludes = Assert.IsType<string[]>(tun["route_exclude_address"]);
+        Assert.Contains("10.10.0.0/16", routeExcludes);
+    }
+
+    [Fact]
+    public void OpenConnect_AndOpenVpn_AndWindowsRas_EnforceSplitTunneling()
+    {
+        var motionProProfile = new VpnProfile
+        {
+            Name = "MotionPro HQ",
+            Protocol = VpnProtocolType.ArraySsl,
+            Server = "vpn.company.com",
+            Port = 443,
+            Username = "alice",
+            RealmOrGroup = "StaffSite",
+            SkipCertVerify = true,
+            SplitTunnelOnly = true,
+            RouteCidrs = "10.0.0.0/8\n172.16.10.0/24"
+        };
+        var mpPolicy = VpnRoutingService.BuildPolicy(motionProProfile);
+        var ocArgs = VpnRoutingService.BuildOpenConnectArguments(motionProProfile, mpPolicy, @"C:\temp\split.cmd");
+
+        Assert.Contains("--protocol=array", ocArgs);
+        Assert.Contains("--user=alice", ocArgs);
+        Assert.Contains("--authgroup=StaffSite", ocArgs);
+        Assert.Contains("--no-cert-check", ocArgs);
+        Assert.Contains(@"--script=C:\temp\split.cmd", ocArgs);
+        Assert.Equal("https://vpn.company.com", ocArgs[^1]);
+
+        var wrapper = VpnRoutingService.BuildOpenConnectSplitWrapperCmd(mpPolicy, @"C:\OpenConnect\vpnc-script-win.js");
+        Assert.Contains("set CISCO_SPLIT_INC=2", wrapper);
+        Assert.Contains("set CISCO_SPLIT_INC_0_ADDR=10.0.0.0", wrapper);
+        Assert.Contains("set CISCO_SPLIT_INC_0_MASK=255.0.0.0", wrapper);
+        Assert.Contains("set INTERNAL_IP4_DNS=", wrapper);
+
+        var ovpnProfile = new VpnProfile
+        {
+            Name = "Corp OpenVPN",
+            Protocol = VpnProtocolType.OpenVpn,
+            ConfigFilePath = @"C:\vpn\corp.ovpn",
+            SplitTunnelOnly = true,
+            RouteCidrs = "192.168.50.0/24"
+        };
+        var ovpnArgs = VpnRoutingService.BuildOpenVpnArguments(ovpnProfile, VpnRoutingService.BuildPolicy(ovpnProfile));
+        Assert.Contains("--route-nopull", ovpnArgs);
+        Assert.Contains("192.168.50.0", ovpnArgs);
+        Assert.Contains("255.255.255.0", ovpnArgs);
+
+        var l2tpProfile = new VpnProfile
+        {
+            Name = "Branch's L2TP",
+            Protocol = VpnProtocolType.L2tpIpsec,
+            Server = "l2tp.branch.com",
+            SplitTunnelOnly = true,
+            RouteCidrs = "10.30.0.0/16"
+        };
+        l2tpProfile.SetPreSharedKey("p's\"k");
+        var psScript = VpnRoutingService.BuildWindowsRasProvisionScript(l2tpProfile, VpnRoutingService.BuildPolicy(l2tpProfile));
+        Assert.Contains("-TunnelType L2tp", psScript);
+        Assert.Contains("-SplitTunneling", psScript);
+        Assert.Contains("-L2tpPsk 'p''s\"k'", psScript);
+        Assert.Contains("Add-VpnConnectionRoute -ConnectionName $name -DestinationPrefix '10.30.0.0/16'", psScript);
+    }
+
+    [Fact]
+    public void ParseWireGuardConfig_StripsDefaultCatchAllAndPreservesIntranetSubnets()
+    {
+        const string wgConf = """
+            [Interface]
+            PrivateKey = my-secret-private-key
+            Address = 10.77.0.5/32
+            DNS = 10.77.0.1
+            MTU = 1380
+
+            [Peer]
+            PublicKey = peer-public-key-123
+            PresharedKey = optional-psk-456
+            Endpoint = wg.company.org:51821
+            AllowedIPs = 0.0.0.0/0, ::/0, 10.77.0.0/16, 172.20.0.0/16
+            """;
+
+        var parsed = VpnRoutingService.ParseWireGuardConfig(wgConf, "CompanyWG");
+
+        Assert.Equal("CompanyWG", parsed.Name);
+        Assert.Equal(VpnProtocolType.WireGuard, parsed.Protocol);
+        Assert.Equal("wg.company.org", parsed.Server);
+        Assert.Equal(51821, parsed.Port);
+        Assert.Equal("my-secret-private-key", parsed.GetWireGuardPrivateKey());
+        Assert.Equal("peer-public-key-123", parsed.WireGuardPeerPublicKey);
+        Assert.Equal("optional-psk-456", parsed.GetWireGuardPsk());
+        Assert.Equal("10.77.0.5/32", parsed.WireGuardLocalAddress);
+        Assert.Equal(1380, parsed.WireGuardMtu);
+        Assert.True(parsed.SplitTunnelOnly);
+        Assert.DoesNotContain("0.0.0.0/0", parsed.RouteCidrs);
+        Assert.Contains("10.77.0.0/16", parsed.RouteCidrs);
+        Assert.Contains("172.20.0.0/16", parsed.RouteCidrs);
+    }
+
+    [Fact]
+    public void SystemProxyBypass_IncludesOsAdapterVpnDomainsAndSkipsInCoreWireGuard()
+    {
+        var osVpn = new VpnProfile
+        {
+            Name = "MotionPro",
+            Protocol = VpnProtocolType.ArraySsl,
+            Server = "vpn.corp.com",
+            RouteDomains = "*.corp.local\nfull:jira.corp.com",
+            RouteCidrs = "10.50.0.0/16"
+        };
+        var osBypass = VpnRoutingService.BuildSystemProxyBypassEntries(VpnRoutingService.BuildPolicy(osVpn));
+        var merged = SystemProxyService.BuildProxyOverride("custom.local", osBypass);
+
+        Assert.Contains("vpn.corp.com", merged);
+        Assert.Contains("*.corp.local", merged);
+        Assert.Contains("jira.corp.com", merged);
+        Assert.Contains("10.50.*", merged);
+
+        var wgVpn = new VpnProfile
+        {
+            Name = "WG",
+            Protocol = VpnProtocolType.WireGuard,
+            Server = "wg.corp.com",
+            RouteDomains = "*.corp.local",
+            RouteCidrs = "10.50.0.0/16"
+        };
+        var wgBypass = VpnRoutingService.BuildSystemProxyBypassEntries(VpnRoutingService.BuildPolicy(wgVpn));
+        Assert.Empty(wgBypass);
+    }
+
+    [Fact]
+    public void SecretProtector_RoundTripsWithoutPlaintextPrefixLeak()
+    {
+        var protectedValue = SecretProtector.Protect("SuperSecret!123");
+        Assert.StartsWith("dpapi:", protectedValue);
+        Assert.DoesNotContain("SuperSecret!123", protectedValue);
+        Assert.Equal("SuperSecret!123", SecretProtector.Unprotect(protectedValue));
+    }
+
+    [Fact]
+    public void VpnClientDownloadService_SelectsExpectedGitLabJobAndOpenVpnUrlsAndInstallArgs()
+    {
+        const string jobsJson = """
+            [
+              { "id": 1001, "name": "Ubuntu22/GnuTLS", "artifacts_file": { "filename": "artifacts.zip" } },
+              { "id": 1002, "name": "MinGW32/GnuTLS", "artifacts_file": { "filename": "artifacts.zip" } },
+              { "id": 1003, "name": "MinGW64/OpenSSL", "artifacts_file": { "filename": "artifacts.zip" } },
+              { "id": 1004, "name": "MinGW64/GnuTLS", "artifacts_file": { "filename": "artifacts.zip" } },
+              { "id": 1005, "name": "MinGW64/GnuTLS" }
+            ]
+            """;
+
+        Assert.Equal(1004L, VpnClientDownloadService.SelectOpenConnectGitLabJob(jobsJson, System.Runtime.InteropServices.Architecture.X64));
+        Assert.Equal(1002L, VpnClientDownloadService.SelectOpenConnectGitLabJob(jobsJson, System.Runtime.InteropServices.Architecture.X86));
+
+        var x64Urls = VpnClientDownloadService.GetOpenVpnDownloadUrls(System.Runtime.InteropServices.Architecture.X64);
+        Assert.Single(x64Urls);
+        Assert.Contains("openvpn-latest-stable-amd64.msi", x64Urls[0]);
+
+        var armUrls = VpnClientDownloadService.GetOpenVpnDownloadUrls(System.Runtime.InteropServices.Architecture.Arm64);
+        Assert.Equal(2, armUrls.Count);
+        Assert.Contains("openvpn-latest-stable-arm64.msi", armUrls[0]);
+        Assert.Contains("openvpn-latest-stable-amd64.msi", armUrls[1]);
+
+        Assert.Equal(@"/S /D=C:\Users\Alice\AppData\Local\ProxyStarter\runtime\vpn\openconnect",
+            VpnClientDownloadService.BuildNsisSilentArgs(@"C:\Users\Alice\AppData\Local\ProxyStarter\runtime\vpn\openconnect\"));
+        Assert.Equal(@"/a ""C:\temp\ovpn.msi"" /qn TARGETDIR=""C:\vpn\openvpn""",
+            VpnClientDownloadService.BuildMsiAdminExtractArguments(@"C:\temp\ovpn.msi", @"C:\vpn\openvpn\"));
+    }
+
+    [Fact]
+    public void VpnClientDownloadService_FindsNestedClientExecutableLocally()
+    {
+        var tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-vpn-test-{Guid.NewGuid():N}");
+        var nestedDir = System.IO.Path.Combine(tempRoot, "Program Files", "OpenVPN", "bin");
+        System.IO.Directory.CreateDirectory(nestedDir);
+        var fakeExe = System.IO.Path.Combine(nestedDir, "openvpn.exe");
+        System.IO.File.WriteAllText(fakeExe, "stub");
+
+        try
+        {
+            var found = VpnClientDownloadService.FindClientExecutable(null, "openvpn.exe", new[] { tempRoot });
+            Assert.Equal(fakeExe, found);
+        }
+        finally
+        {
+            if (System.IO.Directory.Exists(tempRoot))
+            {
+                System.IO.Directory.Delete(tempRoot, recursive: true);
+            }
+        }
+    }
+}

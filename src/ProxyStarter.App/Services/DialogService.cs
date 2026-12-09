@@ -29,6 +29,9 @@ public enum DialogError
     UpdateUnavailable,
     UpdateCheck,
     CoreDownload,
+    VpnOperation,
+    VpnSave,
+    VpnImport,
 }
 
 public interface IDialogService
@@ -39,6 +42,8 @@ public interface IDialogService
     SubscriptionProfile? ShowAddSubscriptionDialog();
     SubscriptionProfile? ShowEditSubscriptionDialog(SubscriptionProfile existing);
     string? ShowEditSubscriptionFileDialog(string profileName, string content);
+    VpnProfile? ShowAddVpnProfileDialog();
+    VpnProfile? ShowEditVpnProfileDialog(VpnProfile existing);
 }
 
 public sealed class DialogService : IDialogService
@@ -158,6 +163,32 @@ public sealed class DialogService : IDialogService
         }
 
         return dialog.ContentText;
+    }
+
+    public VpnProfile? ShowAddVpnProfileDialog()
+    {
+        var dialog = new VpnProfileDialog
+        {
+            Owner = Application.Current?.MainWindow is { IsVisible: true } owner ? owner : null
+        };
+
+        return dialog.ShowDialog() == true ? dialog.ResultProfile : null;
+    }
+
+    public VpnProfile? ShowEditVpnProfileDialog(VpnProfile existing)
+    {
+        if (existing is null)
+        {
+            return null;
+        }
+
+        var dialog = new VpnProfileDialog
+        {
+            Owner = Application.Current?.MainWindow is { IsVisible: true } owner ? owner : null
+        };
+
+        dialog.LoadProfile(existing);
+        return dialog.ShowDialog() == true ? dialog.ResultProfile : null;
     }
 
     private async Task ShowMessageAsync(string title, string message, string closeText)

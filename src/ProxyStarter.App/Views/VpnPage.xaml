@@ -1,0 +1,208 @@
+<Page x:Class="ProxyStarter.App.Views.VpnPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+      xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      mc:Ignorable="d"
+      KeepAlive="True">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="16">
+            <TextBlock Text="{DynamicResource Text_Vpn}"
+                       FontSize="28"
+                       FontWeight="SemiBold"
+                       Margin="0,0,0,16" />
+
+            <!-- Active VPN & Proxy Coexistence Status Card -->
+            <ui:Card Padding="16" Margin="0,0,0,16">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Margin="0,0,16,0">
+                        <TextBlock Text="{DynamicResource Text_VpnStatusTitle}" FontSize="15" FontWeight="SemiBold" Opacity="0.75" />
+                        <TextBlock Text="{Binding ActiveVpnTitle}" FontSize="22" FontWeight="SemiBold" Margin="0,4,0,0" />
+                        <TextBlock Text="{Binding ActiveVpnSubtitle}" Opacity="0.7" Margin="0,4,0,0" TextWrapping="Wrap" />
+                        <TextBlock Text="{Binding CoexistenceStatusText}"
+                                   Margin="0,8,0,0"
+                                   FontWeight="Medium"
+                                   TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right">
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                            <TextBlock Text="{DynamicResource Text_VpnOtpLabel}"
+                                       VerticalAlignment="Center"
+                                       Opacity="0.7"
+                                       Margin="0,0,8,0" />
+                            <TextBox Text="{Binding OtpCode, UpdateSourceTrigger=PropertyChanged}"
+                                     Width="120"
+                                     MinHeight="34"
+                                     Padding="8,0"
+                                     VerticalContentAlignment="Center"
+                                     ToolTip="{DynamicResource Text_VpnOtpHint}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <ui:Button Content="{Binding ConnectButtonLabel}"
+                                       Command="{Binding ToggleConnectCommand}"
+                                       Appearance="Primary"
+                                       Margin="0,0,8,0" />
+                            <ui:Button Content="{DynamicResource Text_VpnDisconnect}"
+                                       Command="{Binding DisconnectCommand}"
+                                       IsEnabled="{Binding IsConnected}" />
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+            </ui:Card>
+
+            <!-- VPN Profiles List -->
+            <ui:Card Padding="16" Margin="0,0,0,16">
+                <StackPanel>
+                    <WrapPanel Margin="0,0,0,12">
+                        <ui:Button Content="{DynamicResource Text_Add}" Command="{Binding AddProfileCommand}" Margin="0,0,8,4" />
+                        <ui:Button Content="{DynamicResource Text_VpnImportWireGuard}" Command="{Binding ImportWireGuardCommand}" Margin="0,0,8,4" />
+                        <ui:Button Content="{DynamicResource Text_Edit}" Command="{Binding EditSelectedCommand}" IsEnabled="{Binding HasSelectedProfile}" Margin="0,0,8,4" />
+                        <ui:Button Content="{DynamicResource Text_VpnPrepareCore}" Command="{Binding PrepareClientCoreCommand}" IsEnabled="{Binding CanPrepareSelectedClient}" Margin="0,0,8,4" />
+                        <ui:Button Content="{DynamicResource Text_VpnConnect}" Command="{Binding ConnectSelectedCommand}" IsEnabled="{Binding HasSelectedProfile}" Margin="0,0,8,4" />
+                        <ui:Button Content="{DynamicResource Text_Remove}" Command="{Binding RemoveSelectedCommand}" IsEnabled="{Binding HasSelectedProfile}" Margin="0,0,0,4" />
+                    </WrapPanel>
+
+                    <DataGrid ItemsSource="{Binding Profiles}"
+                              SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
+                              AutoGenerateColumns="False"
+                              IsReadOnly="True"
+                              CanUserAddRows="False"
+                              SelectionMode="Single"
+                              SelectionUnit="FullRow"
+                              HeadersVisibility="Column"
+                              MouseDoubleClick="OnProfileDoubleClick"
+                              MinHeight="200">
+                        <DataGrid.RowStyle>
+                            <Style TargetType="DataGridRow"
+                                   BasedOn="{StaticResource {x:Type DataGridRow}}">
+                                <Setter Property="Background" Value="Transparent" />
+                                <Setter Property="BorderBrush" Value="Transparent" />
+                                <Setter Property="BorderThickness" Value="1" />
+                                <Style.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter Property="Background" Value="{DynamicResource ControlFillColorSecondaryBrush}" />
+                                    </Trigger>
+                                    <Trigger Property="IsSelected" Value="True">
+                                        <Setter Property="Background" Value="{DynamicResource AccentFillColorSecondaryBrush}" />
+                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+                                    </Trigger>
+                                    <DataTrigger Binding="{Binding IsConnected}" Value="True">
+                                        <Setter Property="Background" Value="{DynamicResource AccentFillColorSecondaryBrush}" />
+                                        <Setter Property="BorderBrush" Value="{DynamicResource AccentFillColorDefaultBrush}" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </DataGrid.RowStyle>
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="{DynamicResource Text_Name}" Binding="{Binding Name}" Width="*" />
+                            <DataGridTextColumn Header="{DynamicResource Text_VpnProtocol}" Binding="{Binding ProtocolDisplayName}" Width="190" />
+                            <DataGridTextColumn Header="{DynamicResource Text_VpnServer}" Binding="{Binding EndpointDisplay}" Width="1.3*" />
+                            <DataGridTextColumn Header="{DynamicResource Text_VpnSplitModeColumn}" Binding="{Binding SplitModeSummary}" Width="150" />
+                            <DataGridTextColumn Header="{DynamicResource Text_Status}" Binding="{Binding StatusText}" Width="110" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </StackPanel>
+            </ui:Card>
+
+            <!-- Split-Tunneling Quick Editor for Selected Profile -->
+            <ui:Card Padding="16" Margin="0,0,0,16" IsEnabled="{Binding HasSelectedProfile}">
+                <StackPanel>
+                    <TextBlock Text="{DynamicResource Text_VpnSplitTunnelSection}"
+                               FontSize="16"
+                               FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding SplitPreviewText}"
+                               Opacity="0.7"
+                               TextWrapping="Wrap"
+                               Margin="0,6,0,10" />
+
+                    <CheckBox Content="{DynamicResource Text_VpnSplitTunnelToggle}"
+                              IsChecked="{Binding SelectedSplitTunnelOnly, Mode=TwoWay}"
+                              Margin="0,0,0,10" />
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="{DynamicResource Text_VpnRouteDomains}" Opacity="0.7" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding SelectedRouteDomains, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     AcceptsReturn="True"
+                                     TextWrapping="Wrap"
+                                     MinHeight="90"
+                                     Padding="10,8"
+                                     VerticalScrollBarVisibility="Auto" />
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="{DynamicResource Text_VpnRouteCidrs}" Opacity="0.7" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding SelectedRouteCidrs, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     AcceptsReturn="True"
+                                     TextWrapping="Wrap"
+                                     MinHeight="90"
+                                     Padding="10,8"
+                                     VerticalScrollBarVisibility="Auto" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Margin="0,10,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="{DynamicResource Text_VpnDnsServers}" Opacity="0.7" Margin="0,0,0,4" />
+                            <TextBox Text="{Binding SelectedDnsServers, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                     MinHeight="36"
+                                     Padding="10,0"
+                                     VerticalContentAlignment="Center" />
+                        </StackPanel>
+                        <ui:Button Grid.Column="2"
+                                   VerticalAlignment="Bottom"
+                                   Content="{DynamicResource Text_VpnSaveAndApply}"
+                                   Command="{Binding SaveSplitRulesCommand}"
+                                   Appearance="Primary" />
+                    </Grid>
+                </StackPanel>
+            </ui:Card>
+
+            <!-- Recent VPN Logs -->
+            <ui:Card Padding="16">
+                <StackPanel>
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0"
+                                   Text="{DynamicResource Text_VpnLogs}"
+                                   FontSize="16"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <ui:Button Content="{DynamicResource Text_Copy}" Command="{Binding CopyLogsCommand}" Margin="0,0,8,0" />
+                            <ui:Button Content="{DynamicResource Text_Clear}" Command="{Binding ClearLogsCommand}" />
+                        </StackPanel>
+                    </Grid>
+
+                    <ListBox ItemsSource="{Binding RecentLogs}"
+                             MinHeight="120"
+                             MaxHeight="220"
+                             FontFamily="Consolas"
+                             FontSize="12"
+                             ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+                </StackPanel>
+            </ui:Card>
+        </StackPanel>
+    </ScrollViewer>
+</Page>

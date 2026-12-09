@@ -26,7 +26,7 @@ internal sealed class FallbackFileDownloader : IFileDownloader
             await _systemProxyDownloader.DownloadFile(url, targetFile, progress, headers, timeout, cancelToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (ShouldRetryDirect(ex))
+        catch (Exception ex) when (ShouldRetryDirect(ex, cancelToken))
         {
             TryDeletePartialFile(targetFile);
             await _directDownloader.DownloadFile(url, targetFile, progress, headers, timeout, cancelToken)
@@ -58,12 +58,26 @@ internal sealed class FallbackFileDownloader : IFileDownloader
         }
     }
 
-    private static bool ShouldRetryDirect(Exception ex)
+    private static bool ShouldRetryDirect(Exception ex, CancellationToken cancelToken = default)
     {
-        return ex is HttpRequestException
-               || ex.InnerException is HttpRequestException
-               || ex.Message.Contains("actively refused", StringComparison.OrdinalIgnoreCase)
-               || ex.Message.Contains("积极拒绝", StringComparison.OrdinalIgnoreCase);
+        if (cancelToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        for (var current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is HttpRequestException
+                or System.Net.Sockets.SocketException
+                or IOException
+                or TimeoutException
+                or TaskCanceledException)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void TryDeletePartialFile(string targetFile)

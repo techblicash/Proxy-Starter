@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -12,7 +12,10 @@ namespace ProxyStarter.App.Services;
 
 public sealed class TrafficMonitorService : IDisposable
 {
+    private const int MaxWebSocketMessageBytes = 64 * 1024;
+
     private readonly AppSettingsStore _settingsStore;
+    private readonly IMihomoProcessService _processService;
     private readonly object _sync = new();
     private CancellationTokenSource? _cts;
     private Task? _runTask;
@@ -21,9 +24,10 @@ public sealed class TrafficMonitorService : IDisposable
 
     public event EventHandler<TrafficSnapshot>? TrafficUpdated;
 
-    public TrafficMonitorService(AppSettingsStore settingsStore)
+    public TrafficMonitorService(AppSettingsStore settingsStore, IMihomoProcessService processService)
     {
         _settingsStore = settingsStore;
+        _processService = processService;
     }
 
     public void Start()
@@ -63,18 +67,55 @@ public sealed class TrafficMonitorService : IDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            if (!_processService.IsRunning)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                continue;
+            }
+
             try
             {
                 using var socket = new ClientWebSocket();
+                socket.Options.Proxy = null;
                 var settings = _settingsStore.Settings;
                 ApplyAuthorization(socket, settings.ApiSecret);
                 var uri = new Uri($"ws://127.0.0.1:{settings.ApiPort}/traffic");
-                await socket.ConnectAsync(uri, cancellationToken);
+                await socket.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
 
                 var buffer = new byte[4096];
+                using var messageBuffer = new MemoryStream();
                 while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
                 {
-                    var result = await socket.ReceiveAsync(buffer, cancellationToken);
+                    messageBuffer.SetLength(0);
+                    WebSocketReceiveResult result;
+                    var overflowed = false;
+                    do
+                    {
+                        result = await socket.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
+                        if (result.MessageType == WebSocketMessageType.Close)
+                        {
+                            break;
+                        }
+
+                        if (!overflowed && messageBuffer.Length + result.Count <= MaxWebSocketMessageBytes)
+                        {
+                            messageBuffer.Write(buffer, 0, result.Count);
+                        }
+                        else
+                        {
+                            overflowed = true;
+                        }
+                    }
+                    while (!result.EndOfMessage);
+
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         break;
@@ -89,7 +130,9 @@ public sealed class TrafficMonitorService : IDisposable
 
                     _lastEmitAtMs = nowMs;
 
-                    if (TryParseTraffic(buffer.AsMemory(0, result.Count), out var up, out var down))
+                    if (!overflowed
+                        && messageBuffer.TryGetBuffer(out var segment)
+                        && TryParseTraffic(segment.AsMemory(), out var up, out var down))
                     {
                         TrafficUpdated?.Invoke(this, new TrafficSnapshot(up, down, 0, 0));
                     }
@@ -109,7 +152,7 @@ public sealed class TrafficMonitorService : IDisposable
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
             }
             catch
             {

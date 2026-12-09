@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
@@ -14,8 +14,10 @@ namespace ProxyStarter.App.Services;
 public sealed class MihomoLogService : IDisposable
 {
     public const int MaxRetentionLimit = 2000;
+    private const int MaxWebSocketMessageBytes = 256 * 1024;
 
     private readonly AppSettingsStore _settingsStore;
+    private readonly IMihomoProcessService _processService;
     private readonly object _syncRoot = new();
     private readonly object _runSync = new();
     private readonly Queue<LogEntry> _entries = new();
@@ -26,9 +28,11 @@ public sealed class MihomoLogService : IDisposable
 
     public int RetentionLimit => GetRetentionLimit();
 
-    public MihomoLogService(AppSettingsStore settingsStore)
+    public MihomoLogService(AppSettingsStore settingsStore, IMihomoProcessService processService)
     {
         _settingsStore = settingsStore;
+        _processService = processService;
+        _processService.LogReceived += OnProcessLogReceived;
     }
 
     public void Start()
@@ -61,6 +65,7 @@ public sealed class MihomoLogService : IDisposable
 
     public void Dispose()
     {
+        _processService.LogReceived -= OnProcessLogReceived;
         Stop();
     }
 
@@ -89,13 +94,93 @@ public sealed class MihomoLogService : IDisposable
         }
     }
 
+    public void AppendLog(string level, string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        var entry = new LogEntry
+        {
+            Level = string.IsNullOrWhiteSpace(level) ? "INFO" : level.Trim().ToUpperInvariant(),
+            Message = message.Trim()
+        };
+
+        AddEntry(entry);
+        LogReceived?.Invoke(this, entry);
+    }
+
+    private void OnProcessLogReceived(object? sender, string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        var entry = new LogEntry
+        {
+            Level = InferProcessLogLevel(message),
+            Message = message.Trim()
+        };
+
+        AddEntry(entry);
+        LogReceived?.Invoke(this, entry);
+    }
+
+    private static string InferProcessLogLevel(string message)
+    {
+        if (message.Contains("level=fatal", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("FATAL", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ERROR";
+        }
+
+        if (message.Contains("level=error", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("ERROR", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("Failed", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("not found", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ERROR";
+        }
+
+        if (message.Contains("level=warning", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("WARN", StringComparison.OrdinalIgnoreCase))
+        {
+            return "WARNING";
+        }
+
+        if (message.Contains("level=debug", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("DEBUG", StringComparison.OrdinalIgnoreCase))
+        {
+            return "DEBUG";
+        }
+
+        return "INFO";
+    }
+
     private async Task RunAsync(CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            if (!_processService.IsRunning)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                continue;
+            }
+
             try
             {
                 using var socket = new ClientWebSocket();
+                socket.Options.Proxy = null;
                 var settings = _settingsStore.Settings;
                 ApplyAuthorization(socket, settings.ApiSecret);
                 var level = string.IsNullOrWhiteSpace(settings.LogLevel) ? "info" : settings.LogLevel;
@@ -106,18 +191,42 @@ public sealed class MihomoLogService : IDisposable
                 }
 
                 var uri = new Uri($"ws://127.0.0.1:{settings.ApiPort}/logs?{query}");
-                await socket.ConnectAsync(uri, cancellationToken);
+                await socket.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
 
                 var buffer = new byte[4096];
+                using var messageBuffer = new MemoryStream();
                 while (socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
                 {
-                    var result = await socket.ReceiveAsync(buffer, cancellationToken);
+                    messageBuffer.SetLength(0);
+                    WebSocketReceiveResult result;
+                    var overflowed = false;
+                    do
+                    {
+                        result = await socket.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
+                        if (result.MessageType == WebSocketMessageType.Close)
+                        {
+                            break;
+                        }
+
+                        if (!overflowed && messageBuffer.Length + result.Count <= MaxWebSocketMessageBytes)
+                        {
+                            messageBuffer.Write(buffer, 0, result.Count);
+                        }
+                        else
+                        {
+                            overflowed = true;
+                        }
+                    }
+                    while (!result.EndOfMessage);
+
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         break;
                     }
 
-                    if (TryParseLog(buffer.AsMemory(0, result.Count), out var entry))
+                    if (!overflowed
+                        && messageBuffer.TryGetBuffer(out var segment)
+                        && TryParseLog(segment.AsMemory(), out var entry))
                     {
                         AddEntry(entry);
                         LogReceived?.Invoke(this, entry);
@@ -138,7 +247,7 @@ public sealed class MihomoLogService : IDisposable
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
             }
             catch
             {

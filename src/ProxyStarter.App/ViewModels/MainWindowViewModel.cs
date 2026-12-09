@@ -11,6 +11,7 @@ namespace ProxyStarter.App.ViewModels;
 public partial class MainWindowViewModel : ObservableObject
 {
     private readonly CoreController _coreController;
+    private readonly VpnController? _vpnController;
     private readonly IWindowService _windowService;
     private readonly LocalizationService _localizationService;
     private readonly AppSettingsStore _settingsStore;
@@ -29,9 +30,11 @@ public partial class MainWindowViewModel : ObservableObject
         IWindowService windowService,
         LocalizationService localizationService,
         AppSettingsStore settingsStore,
-        IDialogService dialogService)
+        IDialogService dialogService,
+        VpnController? vpnController = null)
     {
         _coreController = coreController;
+        _vpnController = vpnController;
         _windowService = windowService;
         _localizationService = localizationService;
         _settingsStore = settingsStore;
@@ -65,8 +68,8 @@ public partial class MainWindowViewModel : ObservableObject
             && !ElevationHelper.IsRunningAsAdministrator())
         {
             var confirmed = await _dialogService.ShowConfirmAsync(
-                "TUN Requires Administrator",
-                "TUN 模式需要管理员权限。是否立即以管理员权限重启应用？");
+                _localizationService.GetString("Text_TunElevationTitle", "TUN Requires Administrator"),
+                _localizationService.GetString("Text_TunElevationBody", "TUN mode requires administrator privileges. Restart Proxy Starter as administrator now?"));
 
             if (!confirmed)
             {
@@ -75,8 +78,7 @@ public partial class MainWindowViewModel : ObservableObject
 
             if (ElevationHelper.TryRestartAsAdministrator())
             {
-                IsExitRequested = true;
-                Application.Current?.Shutdown();
+                await RequestShutdownAsync();
                 return;
             }
 
@@ -96,10 +98,30 @@ public partial class MainWindowViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void Exit()
+    private async Task ExitAsync()
+    {
+        await RequestShutdownAsync();
+    }
+
+    public async Task RequestShutdownAsync()
     {
         IsExitRequested = true;
-        Application.Current.Shutdown();
+        try
+        {
+            using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5));
+            if (_vpnController is not null)
+            {
+                await _vpnController.DisconnectAsync(cts.Token);
+            }
+
+            await _coreController.StopAsync(cts.Token);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "MainWindowViewModel: RequestShutdownAsync");
+        }
+
+        Application.Current?.Shutdown();
     }
 
     private void UpdateCoreLabel()

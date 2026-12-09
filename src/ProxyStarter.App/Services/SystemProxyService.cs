@@ -15,19 +15,30 @@ public sealed class SystemProxyService
     private const int InternetOptionRefresh = 37;
 
     private readonly string _backupPath;
+    private readonly VpnRoutingState? _vpnRoutingState;
     private readonly object _sync = new();
 
-    public SystemProxyService()
+    public SystemProxyService(VpnRoutingState? vpnRoutingState = null)
     {
         _backupPath = Path.Combine(AppPaths.DataDirectory, BackupFileName);
+        _vpnRoutingState = vpnRoutingState;
     }
+
+    private const string DefaultBypassList =
+        "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
 
     public void Apply(AppSettings settings)
     {
+        if (!settings.SystemProxyEnabled)
+        {
+            Restore();
+            return;
+        }
+
         try
         {
-            var port = ResolveProxyPort(settings);
-            if (port <= 0)
+            var proxyServer = BuildProxyServer(settings);
+            if (string.IsNullOrWhiteSpace(proxyServer))
             {
                 return;
             }
@@ -43,13 +54,13 @@ public sealed class SystemProxyService
                 SaveBackupIfNeeded(key);
 
                 key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
-                key.SetValue("ProxyServer", BuildProxyServer(port), RegistryValueKind.String);
+                key.SetValue("ProxyServer", proxyServer, RegistryValueKind.String);
 
-                var proxyOverride = key.GetValue("ProxyOverride") as string;
-                if (string.IsNullOrWhiteSpace(proxyOverride))
-                {
-                    key.SetValue("ProxyOverride", "<local>", RegistryValueKind.String);
-                }
+                var baseOverride = TryLoadBackup(out var backup)
+                    ? backup.ProxyOverride
+                    : key.GetValue("ProxyOverride") as string;
+                var vpnBypass = VpnRoutingService.BuildSystemProxyBypassEntries(_vpnRoutingState?.ActivePolicy);
+                key.SetValue("ProxyOverride", BuildProxyOverride(baseOverride, vpnBypass), RegistryValueKind.String);
 
                 NotifySystemProxyChanged();
             }
@@ -191,29 +202,65 @@ public sealed class SystemProxyService
         }
     }
 
-    private static int ResolveProxyPort(AppSettings settings)
+    internal static string BuildProxyServer(AppSettings settings)
     {
         if (settings.MixedPort > 0)
         {
-            return settings.MixedPort;
+            return $"127.0.0.1:{settings.MixedPort}";
         }
 
         if (settings.HttpPort > 0)
         {
-            return settings.HttpPort;
+            return $"127.0.0.1:{settings.HttpPort}";
         }
 
         if (settings.SocksPort > 0)
         {
-            return settings.SocksPort;
+            return $"socks=127.0.0.1:{settings.SocksPort}";
         }
 
-        return 0;
+        return string.Empty;
     }
 
-    private static string BuildProxyServer(int port)
+    internal static string BuildProxyOverride(
+        string? existingOverride,
+        System.Collections.Generic.IReadOnlyList<string>? extraBypassEntries = null)
     {
-        return $"127.0.0.1:{port}";
+        var entries = new System.Collections.Generic.List<string>();
+        var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(existingOverride))
+        {
+            foreach (var raw in existingOverride.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (seen.Add(raw))
+                {
+                    entries.Add(raw);
+                }
+            }
+        }
+
+        foreach (var entry in DefaultBypassList.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (seen.Add(entry))
+            {
+                entries.Add(entry);
+            }
+        }
+
+        if (extraBypassEntries is not null)
+        {
+            foreach (var entry in extraBypassEntries)
+            {
+                var trimmed = entry?.Trim();
+                if (!string.IsNullOrWhiteSpace(trimmed) && seen.Add(trimmed))
+                {
+                    entries.Add(trimmed);
+                }
+            }
+        }
+
+        return string.Join(";", entries);
     }
 
     private static void NotifySystemProxyChanged()

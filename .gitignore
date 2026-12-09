@@ -7,6 +7,10 @@ obj/
 *.cache
 *.pdb
 *.log
+TestResults/
+
+# Downloaded / bundled proxy core binaries
+src/ProxyStarter.App/runtime/**/*.exe
 
 # OS
 .DS_Store

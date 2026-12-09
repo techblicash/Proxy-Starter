@@ -226,8 +226,8 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel>
-                                                <TextBlock Text="Core type" Style="{StaticResource SettingsItemTitleStyle}" />
-                                                <TextBlock Text="Select which installed core executable to launch."
+                                                <TextBlock Text="{DynamicResource Text_CoreType}" Style="{StaticResource SettingsItemTitleStyle}" />
+                                                <TextBlock Text="{DynamicResource Text_CoreTypeHint}"
                                                            Style="{StaticResource SettingsItemHintStyle}" />
                                             </StackPanel>
                                             <ComboBox Grid.Column="1"
@@ -248,7 +248,10 @@
                                                 <TextBlock Text="{DynamicResource Text_CorePath}" Style="{StaticResource SettingsItemTitleStyle}" />
                                                 <TextBlock Text="{DynamicResource Text_CorePathHint}" Style="{StaticResource SettingsItemHintStyle}" />
                                             </StackPanel>
-                                            <TextBox Grid.Column="1" Width="340" Text="{Binding CorePath}" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                <TextBox Width="260" Text="{Binding CorePath}" Margin="0,0,8,0" />
+                                                <ui:Button Content="{DynamicResource Text_Browse}" Command="{Binding BrowseCorePathCommand}" />
+                                            </StackPanel>
                                         </Grid>
 
                                         <Grid Style="{StaticResource SettingsRowStyle}">
@@ -257,14 +260,14 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel>
-                                                <TextBlock Text="Download cores" Style="{StaticResource SettingsItemTitleStyle}" />
+                                                <TextBlock Text="{DynamicResource Text_DownloadCores}" Style="{StaticResource SettingsItemTitleStyle}" />
                                                 <TextBlock Text="{Binding CoreDownloadStatus}" Style="{StaticResource SettingsItemHintStyle}" />
                                             </StackPanel>
                                             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                                <ui:Button Content="Download selected"
+                                                <ui:Button Content="{DynamicResource Text_DownloadSelectedCore}"
                                                            Command="{Binding DownloadSelectedCoreCommand}"
                                                            Margin="0,0,8,0" />
-                                                <ui:Button Content="Download all"
+                                                <ui:Button Content="{DynamicResource Text_DownloadAllCores}"
                                                            Command="{Binding DownloadAllCoresCommand}" />
                                             </StackPanel>
                                         </Grid>
@@ -278,7 +281,10 @@
                                                 <TextBlock Text="{DynamicResource Text_ConfigPath}" Style="{StaticResource SettingsItemTitleStyle}" />
                                                 <TextBlock Text="{DynamicResource Text_ConfigPathHint}" Style="{StaticResource SettingsItemHintStyle}" />
                                             </StackPanel>
-                                            <TextBox Grid.Column="1" Width="340" Text="{Binding ConfigPath}" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                <TextBox Width="260" Text="{Binding ConfigPath}" Margin="0,0,8,0" />
+                                                <ui:Button Content="{DynamicResource Text_Browse}" Command="{Binding BrowseConfigPathCommand}" />
+                                            </StackPanel>
                                         </Grid>
 
                                         <Grid Margin="0">
@@ -290,7 +296,10 @@
                                                 <TextBlock Text="{DynamicResource Text_ApiSecret}" Style="{StaticResource SettingsItemTitleStyle}" />
                                                 <TextBlock Text="{DynamicResource Text_ApiSecretHint}" Style="{StaticResource SettingsItemHintStyle}" />
                                             </StackPanel>
-                                            <TextBox Grid.Column="1" Width="220" Text="{Binding ApiSecret}" />
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                                <TextBox Width="220" Text="{Binding ApiSecret}" Margin="0,0,8,0" />
+                                                <ui:Button Content="{DynamicResource Text_Generate}" Command="{Binding GenerateApiSecretCommand}" />
+                                            </StackPanel>
                                         </Grid>
                                     </StackPanel>
                                 </ui:Card>
@@ -309,6 +318,18 @@
                                                 <TextBlock Text="{DynamicResource Text_AllowLanHint}" Style="{StaticResource SettingsItemHintStyle}" />
                                             </StackPanel>
                                             <CheckBox Grid.Column="1" IsChecked="{Binding AllowLan}" VerticalAlignment="Center" />
+                                        </Grid>
+
+                                        <Grid Style="{StaticResource SettingsRowStyle}">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel>
+                                                <TextBlock Text="{DynamicResource Text_SystemProxy}" Style="{StaticResource SettingsItemTitleStyle}" />
+                                                <TextBlock Text="{DynamicResource Text_SystemProxyHint}" Style="{StaticResource SettingsItemHintStyle}" />
+                                            </StackPanel>
+                                            <CheckBox Grid.Column="1" IsChecked="{Binding SystemProxyEnabled}" VerticalAlignment="Center" />
                                         </Grid>
 
                                         <Grid Style="{StaticResource SettingsRowStyle}">

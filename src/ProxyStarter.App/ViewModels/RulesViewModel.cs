@@ -56,6 +56,7 @@ public partial class RulesViewModel : ObservableObject, IPageLifecycleAware
 
     public void OnPageActivated()
     {
+        SelectedMode = _settingsStore.Settings.Mode;
         var sources = new List<SubscriptionProfile>
         {
             new() { Id = string.Empty, Name = _localization.GetString("Text_NoSubscriptionRules", "Use built-in and custom rules") }
@@ -104,6 +105,10 @@ public partial class RulesViewModel : ObservableObject, IPageLifecycleAware
         try
         {
             _rulesStore.SaveText(RulesText);
+            if (_coreController.IsRunning)
+            {
+                await _coreController.ReloadIfRunningAsync();
+            }
         }
         catch (System.Exception ex)
         {
@@ -114,7 +119,9 @@ public partial class RulesViewModel : ObservableObject, IPageLifecycleAware
 
         await _dialogService.ShowInfoAsync(
             _localization.GetString("Text_RulesSaved", "Rules saved"),
-            _localization.GetString("Text_RulesRestartHint", "Restart the proxy core to apply the updated rules."));
+            _coreController.IsRunning
+                ? _localization.GetString("Text_RulesAppliedHint", "Updated rules have been applied to the running core.")
+                : _localization.GetString("Text_RulesRestartHint", "Restart the proxy core to apply the updated rules."));
     }
 
     [RelayCommand]

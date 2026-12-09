@@ -47,7 +47,7 @@ public sealed class QosPolicyService
             return QosApplyResult.Fail("QoS requires administrator privileges. Please run Proxy Starter as administrator.");
         }
 
-        var appPath = ResolveCorePath(settings.CorePath);
+        var appPath = ResolveCorePath(settings);
         var limitBits = effectiveLimitKbps <= 0 ? 0 : (long)effectiveLimitKbps * 1024 * 8;
         var script = BuildPolicyScript(appPath, limitBits);
 
@@ -119,9 +119,12 @@ public sealed class QosPolicyService
         {
             using var process = new Process { StartInfo = psi };
             process.Start();
-            var output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var error = await process.StandardError.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken);
+            var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+            await Task.WhenAll(outputTask, errorTask).ConfigureAwait(false);
+            var output = await outputTask.ConfigureAwait(false);
+            var error = await errorTask.ConfigureAwait(false);
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
 
             if (process.ExitCode != 0)
             {
@@ -141,19 +144,15 @@ public sealed class QosPolicyService
         }
     }
 
-    private static string ResolveCorePath(string configuredPath)
+    private static string ResolveCorePath(AppSettings settings)
     {
+        var configuredPath = settings.CorePath;
         if (string.IsNullOrWhiteSpace(configuredPath))
         {
-            return string.Empty;
+            configuredPath = CoreCatalog.Get(settings.CoreType).RelativeExecutablePath;
         }
 
-        if (System.IO.Path.IsPathRooted(configuredPath))
-        {
-            return configuredPath;
-        }
-
-        return System.IO.Path.Combine(AppContext.BaseDirectory, configuredPath);
+        return ProxyCorePath.ResolveExecutable(configuredPath);
     }
 
     private static string EscapePowerShellString(string value)

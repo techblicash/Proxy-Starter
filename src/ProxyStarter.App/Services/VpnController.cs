@@ -1,0 +1,842 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.NetworkInformation;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using ProxyStarter.App.Helpers;
+using ProxyStarter.App.Models;
+
+namespace ProxyStarter.App.Services;
+
+public sealed class VpnController : IDisposable
+{
+    private const int MaxVpnLogEntries = 200;
+
+    private readonly VpnRoutingState _routingState;
+    private readonly CoreController _coreController;
+    private readonly SystemProxyService _systemProxyService;
+    private readonly AppSettingsStore _settingsStore;
+    private readonly MihomoLogService _logService;
+    private readonly VpnClientDownloadService? _clientDownloadService;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _logSync = new();
+    private readonly Queue<string> _recentLogs = new();
+    private readonly WindowsJobObject _jobObject = new();
+
+    private Process? _vpnProcess;
+    private string? _activeRasConnectionName;
+    private string? _tempAuthFile;
+    private string? _tempSplitScriptFile;
+    private VpnProfile? _activeProfile;
+    private bool _disposed;
+
+    public VpnController(
+        VpnRoutingState routingState,
+        CoreController coreController,
+        SystemProxyService systemProxyService,
+        AppSettingsStore settingsStore,
+        MihomoLogService logService,
+        VpnClientDownloadService? clientDownloadService = null)
+    {
+        _routingState = routingState;
+        _coreController = coreController;
+        _systemProxyService = systemProxyService;
+        _settingsStore = settingsStore;
+        _logService = logService;
+        _clientDownloadService = clientDownloadService;
+    }
+
+    public bool IsConnected => _activeProfile is not null;
+    public VpnProfile? ActiveProfile => _activeProfile?.Clone();
+    public VpnRoutingPolicy? ActivePolicy => _routingState.ActivePolicy;
+
+    public event EventHandler<VpnProfile?>? ConnectionChanged;
+    public event EventHandler<string>? VpnLogReceived;
+    public event EventHandler<(string ProfileId, string ExecutablePath)>? ClientExecutableConfigured;
+
+    public async Task<VpnClientEnsureResult> EnsureClientCoreAsync(
+        VpnProfile profile,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (_clientDownloadService is null)
+        {
+            throw new InvalidOperationException("VPN client download service is not available.");
+        }
+
+        var result = await _clientDownloadService.EnsureClientAvailableAsync(
+            profile.Protocol,
+            profile.ClientExecutablePath,
+            msg => EmitLog("INFO", msg),
+            cancellationToken).ConfigureAwait(false);
+
+        if (!string.IsNullOrWhiteSpace(result.ExecutablePath)
+            && !string.Equals(profile.ClientExecutablePath?.Trim(), result.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+        {
+            ClientExecutableConfigured?.Invoke(this, (profile.Id, result.ExecutablePath));
+        }
+
+        return result;
+    }
+
+    public IReadOnlyList<string> GetRecentLogs()
+    {
+        lock (_logSync)
+        {
+            return _recentLogs.ToArray();
+        }
+    }
+
+    public void ClearLogs()
+    {
+        lock (_logSync)
+        {
+            _recentLogs.Clear();
+        }
+    }
+
+    public async Task ConnectAsync(VpnProfile profile, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await DisconnectCoreInternalAsync(syncProxyCore: false, cancellationToken).ConfigureAwait(false);
+
+            var snapshot = profile.Clone();
+            snapshot.TransientOtpCode = profile.TransientOtpCode;
+
+            ValidateProfile(snapshot);
+            var policy = VpnRoutingService.BuildPolicy(snapshot);
+
+            EmitLog("INFO", $"Connecting VPN '{snapshot.Name}' ({VpnProtocols.GetDisplayName(snapshot.Protocol)}, SplitTunnel={snapshot.SplitTunnelOnly})...");
+
+            switch (snapshot.Protocol)
+            {
+                case VpnProtocolType.WireGuard:
+                    await ConnectWireGuardAsync(snapshot, policy, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case VpnProtocolType.Sstp:
+                case VpnProtocolType.Ikev2:
+                case VpnProtocolType.L2tpIpsec:
+                case VpnProtocolType.Pptp:
+                    await ConnectWindowsNativeAsync(snapshot, policy, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case VpnProtocolType.ArraySsl:
+                case VpnProtocolType.OpenConnect:
+                    await ConnectOpenConnectAsync(snapshot, policy, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                case VpnProtocolType.OpenVpn:
+                    await ConnectOpenVpnAsync(snapshot, policy, cancellationToken).ConfigureAwait(false);
+                    break;
+
+                default:
+                    throw new NotSupportedException($"Unsupported VPN protocol: {snapshot.Protocol}");
+            }
+
+            _activeProfile = snapshot;
+            ConnectionChanged?.Invoke(this, ActiveProfile);
+            EmitLog("INFO", $"VPN '{snapshot.Name}' is connected. Proxy coexistence active (SplitTunnel={snapshot.SplitTunnelOnly}).");
+        }
+        catch (Exception ex)
+        {
+            EmitLog("ERROR", $"Failed to connect VPN '{profile.Name}': {ex.Message}");
+            CrashLogger.Log(ex, $"VpnController: ConnectAsync ({profile.Protocol})");
+            await DisconnectCoreInternalAsync(syncProxyCore: true, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task DisconnectAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await DisconnectCoreInternalAsync(syncProxyCore: true, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Rebuilds the active split-tunnel routing policy when the user edits an already-connected VPN profile.
+    /// </summary>
+    public async Task RefreshActivePolicyAsync(VpnProfile updatedProfile, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_activeProfile is null || !string.Equals(_activeProfile.Id, updatedProfile.Id, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            var snapshot = updatedProfile.Clone();
+            var existingAdapter = _routingState.ActivePolicy?.EffectiveAdapterName;
+            var newPolicy = VpnRoutingService.BuildPolicy(snapshot, existingAdapter);
+            _activeProfile = snapshot;
+            _routingState.SetActivePolicy(newPolicy);
+
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            ConnectionChanged?.Invoke(this, ActiveProfile);
+            EmitLog("INFO", $"Updated split-tunnel routing rules for active VPN '{snapshot.Name}'.");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task ConnectWireGuardAsync(VpnProfile profile, VpnRoutingPolicy policy, CancellationToken cancellationToken)
+    {
+        if (!VpnRoutingService.TryBuildMihomoWireGuardProxy(policy, out _))
+        {
+            throw new InvalidOperationException("WireGuard requires server endpoint, private key, and peer public key.");
+        }
+
+        _routingState.SetActivePolicy(policy);
+
+        if (_coreController.IsRunning)
+        {
+            EmitLog("INFO", "Reloading running proxy core with built-in WireGuard VPN split-tunnel outbound...");
+            await _coreController.ReloadIfRunningAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            EmitLog("INFO", "Starting proxy core to host built-in WireGuard VPN split-tunnel outbound...");
+            await _coreController.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (_coreController.IsRunning)
+        {
+            _systemProxyService.Apply(_settingsStore.Settings);
+        }
+    }
+
+    private async Task ConnectWindowsNativeAsync(VpnProfile profile, VpnRoutingPolicy policy, CancellationToken cancellationToken)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            throw new PlatformNotSupportedException("Windows Native RAS VPN protocols require Windows.");
+        }
+
+        var connectionName = VpnRoutingService.BuildWindowsRasConnectionName(profile);
+        var provisionScript = VpnRoutingService.BuildWindowsRasProvisionScript(profile, policy);
+        EmitLog("INFO", $"Provisioning Windows RAS VPN '{connectionName}' ({VpnProtocols.GetWindowsTunnelType(profile.Protocol)}, SplitTunneling={profile.SplitTunnelOnly})...");
+
+        await RunPowerShellScriptAsync(provisionScript, cancellationToken).ConfigureAwait(false);
+
+        EmitLog("INFO", $"Dialing Windows RAS VPN '{connectionName}'...");
+        var dialArgs = new List<string> { connectionName };
+        if (!string.IsNullOrWhiteSpace(profile.Username))
+        {
+            dialArgs.Add(profile.Username.Trim());
+            dialArgs.Add(profile.GetPassword());
+        }
+
+        var dialResult = await RunCommandAsync("rasdial.exe", dialArgs, cancellationToken).ConfigureAwait(false);
+        if (dialResult.ExitCode != 0)
+        {
+            var err = string.IsNullOrWhiteSpace(dialResult.StdErr) ? dialResult.StdOut : dialResult.StdErr;
+            throw new InvalidOperationException($"rasdial failed (exit {dialResult.ExitCode}): {err.Trim()}");
+        }
+
+        _activeRasConnectionName = connectionName;
+        var adapterName = DetectAdapterName(connectionName, profile.AdapterName);
+        var updatedPolicy = VpnRoutingService.BuildPolicy(profile, adapterName);
+        _routingState.SetActivePolicy(updatedPolicy);
+
+        await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ConnectOpenConnectAsync(VpnProfile profile, VpnRoutingPolicy policy, CancellationToken cancellationToken)
+    {
+        var executable = await ResolveOrAutoInstallClientAsync(
+            profile,
+            "openconnect.exe",
+            new[]
+            {
+                Path.Combine(VpnClientDownloadService.ManagedOpenConnectDirectory, "openconnect.exe"),
+                Path.Combine(AppPaths.RuntimeDirectory, "vpn", "openconnect", "openconnect.exe"),
+                Path.Combine(AppPaths.RuntimeDirectory, "vpn", "openconnect.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "OpenConnect", "openconnect.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "OpenConnect", "openconnect.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "OpenConnect-GUI", "openconnect.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "OpenConnect-GUI", "openconnect.exe")
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        string? splitScriptPath = null;
+        if (profile.SplitTunnelOnly)
+        {
+            var baseVpncScript = LocateVpncScript(Path.GetDirectoryName(executable));
+            var vpnDir = Path.Combine(AppPaths.DataDirectory, "vpn");
+            Directory.CreateDirectory(vpnDir);
+            splitScriptPath = Path.Combine(vpnDir, $"vpnc-split-{profile.Id}.cmd");
+            var scriptContent = VpnRoutingService.BuildOpenConnectSplitWrapperCmd(policy, baseVpncScript);
+            AtomicFile.WriteAllText(splitScriptPath, scriptContent, new UTF8Encoding(false));
+            _tempSplitScriptFile = splitScriptPath;
+        }
+
+        var args = VpnRoutingService.BuildOpenConnectArguments(profile, policy, splitScriptPath);
+        var stdinLines = new List<string>();
+        var password = profile.GetPassword();
+        if (!string.IsNullOrEmpty(password))
+        {
+            stdinLines.Add(password);
+        }
+
+        if (!string.IsNullOrWhiteSpace(profile.TransientOtpCode))
+        {
+            stdinLines.Add(profile.TransientOtpCode.Trim());
+        }
+
+        // Apply routing policy BEFORE launching so VPN gateway bypass is ready immediately.
+        _routingState.SetActivePolicy(policy);
+        await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+
+        await StartManagedVpnProcessAsync(executable, args, stdinLines, cancellationToken).ConfigureAwait(false);
+
+        var detectedAdapter = DetectAdapterName("OpenConnect", profile.AdapterName, "Wintun", "TAP-Windows");
+        if (!string.IsNullOrWhiteSpace(detectedAdapter)
+            && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase))
+        {
+            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter));
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ConnectOpenVpnAsync(VpnProfile profile, VpnRoutingPolicy policy, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(profile.ConfigFilePath) || !File.Exists(profile.ConfigFilePath))
+        {
+            throw new FileNotFoundException("OpenVPN requires a valid .ovpn configuration file.", profile.ConfigFilePath);
+        }
+
+        var executable = await ResolveOrAutoInstallClientAsync(
+            profile,
+            "openvpn.exe",
+            new[]
+            {
+                Path.Combine(VpnClientDownloadService.ManagedOpenVpnDirectory, "openvpn.exe"),
+                Path.Combine(AppPaths.RuntimeDirectory, "vpn", "openvpn", "openvpn.exe"),
+                Path.Combine(AppPaths.RuntimeDirectory, "vpn", "openvpn.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "OpenVPN", "bin", "openvpn.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "OpenVPN", "bin", "openvpn.exe")
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        string? authFile = null;
+        if (!string.IsNullOrWhiteSpace(profile.Username))
+        {
+            var vpnDir = Path.Combine(AppPaths.DataDirectory, "vpn");
+            Directory.CreateDirectory(vpnDir);
+            authFile = Path.Combine(vpnDir, $"ovpn-auth-{Guid.NewGuid():N}.tmp");
+            File.WriteAllText(authFile, $"{profile.Username.Trim()}\n{profile.GetPassword()}\n", new UTF8Encoding(false));
+            _tempAuthFile = authFile;
+        }
+
+        var args = VpnRoutingService.BuildOpenVpnArguments(profile, policy, authFile);
+
+        _routingState.SetActivePolicy(policy);
+        await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+
+        await StartManagedVpnProcessAsync(executable, args, Array.Empty<string>(), cancellationToken).ConfigureAwait(false);
+
+        var detectedAdapter = DetectAdapterName("OpenVPN", profile.AdapterName, "Wintun", "TAP-Windows");
+        if (!string.IsNullOrWhiteSpace(detectedAdapter)
+            && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase))
+        {
+            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter));
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task StartManagedVpnProcessAsync(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        IReadOnlyList<string> stdinLines,
+        CancellationToken cancellationToken)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executablePath,
+            WorkingDirectory = Path.GetDirectoryName(executablePath) ?? AppPaths.DataDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = stdinLines.Count > 0,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        foreach (var arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        var process = new Process
+        {
+            StartInfo = startInfo,
+            EnableRaisingEvents = true
+        };
+
+        var startupOutput = new StringBuilder();
+        var outputLock = new object();
+
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (string.IsNullOrWhiteSpace(e.Data))
+            {
+                return;
+            }
+
+            lock (outputLock)
+            {
+                if (startupOutput.Length < 4096)
+                {
+                    startupOutput.AppendLine(e.Data);
+                }
+            }
+
+            EmitLog("INFO", e.Data);
+        };
+
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (string.IsNullOrWhiteSpace(e.Data))
+            {
+                return;
+            }
+
+            lock (outputLock)
+            {
+                if (startupOutput.Length < 4096)
+                {
+                    startupOutput.AppendLine(e.Data);
+                }
+            }
+
+            EmitLog("WARNING", e.Data);
+        };
+
+        process.Exited += (_, _) =>
+        {
+            if (ReferenceEquals(_vpnProcess, process))
+            {
+                EmitLog("WARNING", $"VPN client process exited unexpectedly (code {SafeGetExitCode(process)}).");
+                _ = Task.Run(() => DisconnectAsync(CancellationToken.None));
+            }
+        };
+
+        if (!process.Start())
+        {
+            process.Dispose();
+            throw new InvalidOperationException($"Failed to start VPN client: {executablePath}");
+        }
+
+        _jobObject.TryAssignProcess(process);
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+
+        if (stdinLines.Count > 0)
+        {
+            try
+            {
+                foreach (var line in stdinLines)
+                {
+                    await process.StandardInput.WriteLineAsync(line).ConfigureAwait(false);
+                }
+
+                await process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+                process.StandardInput.Close();
+            }
+            catch (Exception ex)
+            {
+                EmitLog("WARNING", $"Could not feed credentials to VPN stdin: {ex.Message}");
+            }
+        }
+
+        _vpnProcess = process;
+
+        // Wait briefly to catch immediate auth / config / privilege errors.
+        await Task.Delay(TimeSpan.FromMilliseconds(1500), cancellationToken).ConfigureAwait(false);
+        if (process.HasExited)
+        {
+            string details;
+            lock (outputLock)
+            {
+                details = startupOutput.ToString().Trim();
+            }
+
+            var code = SafeGetExitCode(process);
+            throw new InvalidOperationException(string.IsNullOrWhiteSpace(details)
+                ? $"VPN client exited immediately with code {code}."
+                : $"VPN client exited with code {code}:\n{details}");
+        }
+    }
+
+    private async Task DisconnectCoreInternalAsync(bool syncProxyCore, CancellationToken cancellationToken)
+    {
+        var previousName = _activeProfile?.Name;
+        var hadConnection = _activeProfile is not null || _vpnProcess is not null || !string.IsNullOrWhiteSpace(_activeRasConnectionName);
+
+        if (_vpnProcess is not null)
+        {
+            var process = _vpnProcess;
+            _vpnProcess = null;
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(_activeRasConnectionName))
+        {
+            var rasName = _activeRasConnectionName;
+            _activeRasConnectionName = null;
+            try
+            {
+                await RunCommandAsync("rasdial.exe", new[] { rasName, "/DISCONNECT" }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.Log(ex, "VpnController: Disconnect RAS");
+            }
+        }
+
+        CleanupTempFiles();
+
+        _activeProfile = null;
+        _routingState.SetActivePolicy(null);
+
+        if (syncProxyCore && hadConnection)
+        {
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (hadConnection)
+        {
+            ConnectionChanged?.Invoke(this, null);
+            if (!string.IsNullOrWhiteSpace(previousName))
+            {
+                EmitLog("INFO", $"VPN '{previousName}' disconnected. Proxy routing restored.");
+            }
+        }
+    }
+
+    private async Task SyncProxyCoexistenceAsync(CancellationToken cancellationToken)
+    {
+        if (!_coreController.IsRunning)
+        {
+            return;
+        }
+
+        try
+        {
+            await _coreController.ReloadIfRunningAsync(cancellationToken).ConfigureAwait(false);
+            _systemProxyService.Apply(_settingsStore.Settings);
+        }
+        catch (Exception ex)
+        {
+            EmitLog("WARNING", $"Could not reload proxy core after VPN routing change: {ex.Message}");
+            CrashLogger.Log(ex, "VpnController: SyncProxyCoexistenceAsync");
+        }
+    }
+
+    private static void ValidateProfile(VpnProfile profile)
+    {
+        if (profile.Protocol == VpnProtocolType.OpenVpn)
+        {
+            if (string.IsNullOrWhiteSpace(profile.ConfigFilePath))
+            {
+                throw new InvalidOperationException("OpenVPN profile requires a .ovpn configuration file path.");
+            }
+
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(profile.Server))
+        {
+            throw new InvalidOperationException("VPN server address is required.");
+        }
+
+        if (profile.Protocol == VpnProtocolType.WireGuard)
+        {
+            if (string.IsNullOrWhiteSpace(profile.GetWireGuardPrivateKey())
+                || string.IsNullOrWhiteSpace(profile.WireGuardPeerPublicKey))
+            {
+                throw new InvalidOperationException("WireGuard profile requires both Private Key and Peer Public Key.");
+            }
+        }
+    }
+
+    private static async Task RunPowerShellScriptAsync(string script, CancellationToken cancellationToken)
+    {
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+        var args = new[]
+        {
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded
+        };
+
+        var result = await RunCommandAsync("powershell.exe", args, cancellationToken).ConfigureAwait(false);
+        if (result.ExitCode != 0)
+        {
+            var err = string.IsNullOrWhiteSpace(result.StdErr) ? result.StdOut : result.StdErr;
+            throw new InvalidOperationException($"PowerShell VPN setup failed (exit {result.ExitCode}): {err.Trim()}");
+        }
+    }
+
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunCommandAsync(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        CancellationToken cancellationToken)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = fileName,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+
+        foreach (var arg in arguments)
+        {
+            startInfo.ArgumentList.Add(arg);
+        }
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+        var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        return (process.ExitCode, await stdOutTask.ConfigureAwait(false), await stdErrTask.ConfigureAwait(false));
+    }
+
+    private async Task<string> ResolveOrAutoInstallClientAsync(
+        VpnProfile profile,
+        string binaryName,
+        IReadOnlyList<string> defaultCandidates,
+        CancellationToken cancellationToken)
+    {
+        if (_clientDownloadService is not null)
+        {
+            var ensured = await _clientDownloadService.EnsureClientAvailableAsync(
+                profile.Protocol,
+                profile.ClientExecutablePath,
+                message => EmitLog("INFO", message),
+                cancellationToken).ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(ensured.ExecutablePath)
+                && !string.Equals(profile.ClientExecutablePath?.Trim(), ensured.ExecutablePath, StringComparison.OrdinalIgnoreCase))
+            {
+                profile.ClientExecutablePath = ensured.ExecutablePath;
+                ClientExecutableConfigured?.Invoke(this, (profile.Id, ensured.ExecutablePath));
+            }
+
+            return ensured.ExecutablePath;
+        }
+
+        var executable = ResolveClientExecutable(profile.ClientExecutablePath, binaryName, defaultCandidates);
+        if (string.IsNullOrWhiteSpace(executable))
+        {
+            throw new FileNotFoundException(
+                $"Could not find {binaryName}. Install it or specify the client executable path in the VPN profile.");
+        }
+
+        return executable;
+    }
+
+    private static string? ResolveClientExecutable(string? configuredPath, string binaryName, IReadOnlyList<string> defaultCandidates)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredPath) && File.Exists(configuredPath.Trim()))
+        {
+            return configuredPath.Trim();
+        }
+
+        foreach (var candidate in defaultCandidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var candidate = Path.Combine(dir, binaryName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? LocateVpncScript(string? openConnectDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(openConnectDirectory))
+        {
+            return null;
+        }
+
+        var candidates = new[]
+        {
+            Path.Combine(openConnectDirectory, "vpnc-script-win.js"),
+            Path.Combine(openConnectDirectory, "vpnc-script.js")
+        };
+
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    private static string DetectAdapterName(string primaryKeyword, string? configuredName, params string[] fallbackKeywords)
+    {
+        if (!string.IsNullOrWhiteSpace(configuredName))
+        {
+            return configuredName.Trim();
+        }
+
+        try
+        {
+            var interfaces = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic => nic.OperationalStatus == OperationalStatus.Up)
+                .ToList();
+
+            var exact = interfaces.FirstOrDefault(nic =>
+                nic.Name.Equals(primaryKeyword, StringComparison.OrdinalIgnoreCase)
+                || nic.Description.Contains(primaryKeyword, StringComparison.OrdinalIgnoreCase));
+            if (exact is not null)
+            {
+                return exact.Name;
+            }
+
+            foreach (var keyword in fallbackKeywords)
+            {
+                var match = interfaces.FirstOrDefault(nic =>
+                    nic.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+                    || nic.Description.Contains(keyword, StringComparison.OrdinalIgnoreCase));
+                if (match is not null)
+                {
+                    return match.Name;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return string.Empty;
+    }
+
+    private void CleanupTempFiles()
+    {
+        TryDeleteFile(_tempAuthFile);
+        _tempAuthFile = null;
+        TryDeleteFile(_tempSplitScriptFile);
+        _tempSplitScriptFile = null;
+    }
+
+    private static void TryDeleteFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static int SafeGetExitCode(Process process)
+    {
+        try
+        {
+            return process.ExitCode;
+        }
+        catch
+        {
+            return -1;
+        }
+    }
+
+    private void EmitLog(string level, string message)
+    {
+        var formatted = $"[{DateTime.Now:HH:mm:ss}] [{level}] {message}";
+        lock (_logSync)
+        {
+            _recentLogs.Enqueue(formatted);
+            while (_recentLogs.Count > MaxVpnLogEntries)
+            {
+                _recentLogs.Dequeue();
+            }
+        }
+
+        _logService.AppendLog(level, $"[VPN] {message}");
+        VpnLogReceived?.Invoke(this, formatted);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            Task.Run(() => DisconnectAsync(cts.Token)).GetAwaiter().GetResult();
+        }
+        catch
+        {
+        }
+
+        _jobObject.Dispose();
+        _gate.Dispose();
+    }
+}

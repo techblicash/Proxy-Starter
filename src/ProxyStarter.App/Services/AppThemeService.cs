@@ -9,11 +9,16 @@ using Wpf.Ui.Controls;
 
 namespace ProxyStarter.App.Services;
 
-public sealed class AppThemeService
+public sealed class AppThemeService : IDisposable
 {
-    private static bool _isFollowingSystem;
-    private static bool _systemThemeTrackingEnabled;
-    private static readonly UserPreferenceChangedEventHandler SystemThemeChangedHandler = OnSystemThemeChanged;
+    private readonly AppSettingsStore _settingsStore;
+    private bool _isFollowingSystem;
+    private bool _systemThemeTrackingEnabled;
+
+    public AppThemeService(AppSettingsStore settingsStore)
+    {
+        _settingsStore = settingsStore;
+    }
 
     public void ApplyTheme(string? theme, Window? window = null)
     {
@@ -49,6 +54,12 @@ public sealed class AppThemeService
         EnsureWindowBackdrop(targetWindow);
 
         ApplyToWindowWhenReady(targetWindow, desiredTheme);
+    }
+
+    public void Dispose()
+    {
+        _isFollowingSystem = false;
+        DisableSystemThemeTracking();
     }
 
     private static ApplicationTheme GetSystemApplicationTheme()
@@ -128,7 +139,7 @@ public sealed class AppThemeService
         }
     }
 
-    private static void UpdateAcrylicTints(ApplicationTheme theme)
+    private void UpdateAcrylicTints(ApplicationTheme theme)
     {
         var resources = Application.Current?.Resources;
         if (resources is null)
@@ -137,18 +148,10 @@ public sealed class AppThemeService
         }
 
         var isDark = theme == ApplicationTheme.Dark || theme == ApplicationTheme.HighContrast;
+        var settings = _settingsStore.Settings;
 
-        AppSettings? settings = null;
-        try
-        {
-            settings = global::ProxyStarter.App.App.Services.GetService<AppSettingsStore>()?.Settings;
-        }
-        catch
-        {
-        }
-
-        var paneAlpha = System.Math.Clamp(settings?.PaneAcrylicOpacity ?? (isDark ? 0x70 : 0x66), 0, 255);
-        var contentAlpha = System.Math.Clamp(settings?.ContentAcrylicOpacity ?? (isDark ? 0xA8 : 0xCC), 0, 255);
+        var paneAlpha = Math.Clamp(settings?.PaneAcrylicOpacity ?? (isDark ? 0x70 : 0x66), 0, 255);
+        var contentAlpha = Math.Clamp(settings?.ContentAcrylicOpacity ?? (isDark ? 0xA8 : 0xCC), 0, 255);
 
         var paneTint = isDark
             ? System.Windows.Media.Color.FromArgb((byte)paneAlpha, 0x00, 0x00, 0x00)
@@ -162,7 +165,7 @@ public sealed class AppThemeService
         resources["ContentAcrylicTintBrush"] = new SolidColorBrush(contentTint);
     }
 
-    private static void UpdateFontSize()
+    private void UpdateFontSize()
     {
         var resources = Application.Current?.Resources;
         if (resources is null)
@@ -170,16 +173,7 @@ public sealed class AppThemeService
             return;
         }
 
-        AppSettings? settings = null;
-        try
-        {
-            settings = global::ProxyStarter.App.App.Services.GetService<AppSettingsStore>()?.Settings;
-        }
-        catch
-        {
-        }
-
-        var fontSize = System.Math.Clamp(settings?.FontSize ?? 12, 10, 24);
+        var fontSize = Math.Clamp(_settingsStore.Settings?.FontSize ?? 12, 10, 24);
         resources["AppFontSize"] = (double)fontSize;
     }
 
@@ -194,29 +188,29 @@ public sealed class AppThemeService
         }
     }
 
-    private static void EnableSystemThemeTracking()
+    private void EnableSystemThemeTracking()
     {
         if (_systemThemeTrackingEnabled)
         {
             return;
         }
 
-        SystemEvents.UserPreferenceChanged += SystemThemeChangedHandler;
+        SystemEvents.UserPreferenceChanged += OnSystemThemeChanged;
         _systemThemeTrackingEnabled = true;
     }
 
-    private static void DisableSystemThemeTracking()
+    private void DisableSystemThemeTracking()
     {
         if (!_systemThemeTrackingEnabled)
         {
             return;
         }
 
-        SystemEvents.UserPreferenceChanged -= SystemThemeChangedHandler;
+        SystemEvents.UserPreferenceChanged -= OnSystemThemeChanged;
         _systemThemeTrackingEnabled = false;
     }
 
-    private static void OnSystemThemeChanged(object? sender, UserPreferenceChangedEventArgs e)
+    private void OnSystemThemeChanged(object? sender, UserPreferenceChangedEventArgs e)
     {
         if (!_isFollowingSystem)
         {
@@ -231,7 +225,7 @@ public sealed class AppThemeService
         }
 
         var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null)
+        if (dispatcher is null || dispatcher.HasShutdownStarted)
         {
             return;
         }
@@ -258,6 +252,6 @@ public sealed class AppThemeService
             return;
         }
 
-        dispatcher.Invoke(ApplyNow);
+        dispatcher.BeginInvoke(ApplyNow);
     }
 }

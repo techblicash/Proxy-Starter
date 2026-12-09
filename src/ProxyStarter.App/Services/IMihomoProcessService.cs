@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 using ProxyStarter.App.Models;
@@ -14,4 +14,5 @@ public interface IMihomoProcessService
 
     Task StartAsync(MihomoLaunchOptions options, CancellationToken cancellationToken = default);
     Task StopAsync(CancellationToken cancellationToken = default);
+    string GetRecentOutput();
 }

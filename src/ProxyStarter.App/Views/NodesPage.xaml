@@ -162,12 +162,14 @@
                 <WrapPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,12">
                     <ui:Button Content="{DynamicResource Text_Refresh}" Command="{Binding RefreshNodesCommand}" Margin="0,0,8,8" />
                     <ui:Button Content="{DynamicResource Text_LocateActiveNode}" Click="OnLocateActiveNodeClick" Margin="0,0,8,8" />
+                    <ui:Button Content="{DynamicResource Text_SortByLatency}" Command="{Binding ToggleSortByLatencyCommand}" Margin="0,0,8,8" />
                     <ui:Button Content="{DynamicResource Text_TcpTest}" Command="{Binding TcpTestCommand}" Margin="0,0,8,8" />
                     <ui:Button Content="{DynamicResource Text_ConnectTest}" Command="{Binding ConnectTestCommand}" Margin="0,0,8,8" />
                     <ui:Button Content="{DynamicResource Text_SpeedTest}" Command="{Binding SpeedTestCommand}" Margin="0,0,8,8" />
                     <ui:Button Content="{DynamicResource Text_TcpTestAll}" Command="{Binding TcpTestAllCommand}" Margin="0,0,8,8" />
                     <ui:Button Content="{DynamicResource Text_ConnectTestAll}" Command="{Binding ConnectTestAllCommand}" Margin="0,0,8,8" />
                     <ui:Button Content="{DynamicResource Text_SpeedTestAll}" Command="{Binding SpeedTestAllCommand}" Margin="0,0,8,8" />
+                    <ui:Button Content="{DynamicResource Text_CancelTests}" Command="{Binding CancelTestsCommand}" Appearance="Danger" Margin="0,0,8,8" />
                 </WrapPanel>
 
                 <WrapPanel Grid.Row="1" Margin="0,0,0,12">

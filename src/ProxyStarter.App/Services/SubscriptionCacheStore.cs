@@ -262,29 +262,89 @@ public sealed class SubscriptionCacheStore
         }
     }
 
+    public void Delete(string profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            var paths = new[]
+            {
+                GetNodesPath(profileId),
+                GetProxiesPath(profileId),
+                GetRuleProvidersPath(profileId),
+                GetRulesPath(profileId),
+                GetRawPath(profileId)
+            };
+
+            foreach (var path in paths)
+            {
+                TryDeleteFile(path);
+                TryDeleteFile(AtomicFile.GetBackupPath(path));
+            }
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, $"SubscriptionCacheStore: Delete {Path.GetFileName(path)}");
+        }
+    }
+
+    private static string SanitizeProfileId(string profileId)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var builder = new StringBuilder(profileId.Length);
+        foreach (var ch in profileId.Trim())
+        {
+            if (ch == '.' || ch == '/' || ch == '\\' || Array.IndexOf(invalid, ch) >= 0)
+            {
+                builder.Append('_');
+            }
+            else
+            {
+                builder.Append(ch);
+            }
+        }
+
+        return builder.Length == 0 ? "profile" : builder.ToString();
+    }
+
     private string GetNodesPath(string profileId)
     {
-        return Path.Combine(_cacheDirectory, $"{profileId}.nodes.json");
+        return Path.Combine(_cacheDirectory, $"{SanitizeProfileId(profileId)}.nodes.json");
     }
 
     private string GetProxiesPath(string profileId)
     {
-        return Path.Combine(_cacheDirectory, $"{profileId}.proxies.yaml");
+        return Path.Combine(_cacheDirectory, $"{SanitizeProfileId(profileId)}.proxies.yaml");
     }
 
     private string GetRuleProvidersPath(string profileId)
     {
-        return Path.Combine(_cacheDirectory, $"{profileId}.rule-providers.yaml");
+        return Path.Combine(_cacheDirectory, $"{SanitizeProfileId(profileId)}.rule-providers.yaml");
     }
 
     private string GetRulesPath(string profileId)
     {
-        return Path.Combine(_cacheDirectory, $"{profileId}.rules.txt");
+        return Path.Combine(_cacheDirectory, $"{SanitizeProfileId(profileId)}.rules.txt");
     }
 
     private string GetRawPath(string profileId)
     {
-        return Path.Combine(_cacheDirectory, $"{profileId}.raw.txt");
+        return Path.Combine(_cacheDirectory, $"{SanitizeProfileId(profileId)}.raw.txt");
     }
 
     private Dictionary<string, object> DeserializeYamlMapping(string? content)

@@ -9,19 +9,13 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using ProxyStarter.App.Helpers;
 using YamlDotNet.Serialization;
 
 namespace ProxyStarter.App.Services;
 
 public sealed class LatencyTestService
 {
-    private static readonly string[] UrlTestCandidates =
-    {
-        "https://www.gstatic.com/generate_204",
-        "https://cp.cloudflare.com/generate_204",
-        "http://www.msftconnecttest.com/connecttest.txt"
-    };
-
     private static readonly string[] SpeedTestCandidates =
     {
         "https://speed.cloudflare.com/__down?bytes=5000000",
@@ -32,16 +26,19 @@ public sealed class LatencyTestService
     private readonly MihomoApiClient _apiClient;
     private readonly AppSettingsStore _settingsStore;
     private readonly ProxyCatalogStore _proxyCatalogStore;
+    private readonly IMihomoProcessService _processService;
     private readonly ISerializer _serializer;
 
     public LatencyTestService(
         MihomoApiClient apiClient,
         AppSettingsStore settingsStore,
-        ProxyCatalogStore proxyCatalogStore)
+        ProxyCatalogStore proxyCatalogStore,
+        IMihomoProcessService processService)
     {
         _apiClient = apiClient;
         _settingsStore = settingsStore;
         _proxyCatalogStore = proxyCatalogStore;
+        _processService = processService;
         _serializer = new SerializerBuilder().Build();
     }
 
@@ -53,9 +50,13 @@ public sealed class LatencyTestService
             var watch = Stopwatch.StartNew();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(timeoutMs);
-            await client.ConnectAsync(host, port, timeoutCts.Token);
+            await client.ConnectAsync(host, port, timeoutCts.Token).ConfigureAwait(false);
             watch.Stop();
             return (int)watch.ElapsedMilliseconds;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
@@ -65,13 +66,148 @@ public sealed class LatencyTestService
 
     public async Task<int> TestProxyDelayAsync(string proxyName, int timeoutMs = 5000, CancellationToken cancellationToken = default)
     {
-        var latency = await TestWithTemporaryMihomoAsync(proxyName, timeoutMs, cancellationToken).ConfigureAwait(false);
-        if (latency >= 0)
+        if (string.IsNullOrWhiteSpace(proxyName))
         {
-            return latency;
+            return -1;
         }
 
-        return await _apiClient.TestDelayAsync(proxyName, timeoutMs, cancellationToken).ConfigureAwait(false);
+        if (_processService.IsRunning)
+        {
+            var runningLatency = await _apiClient.TestDelayAsync(proxyName, timeoutMs, cancellationToken).ConfigureAwait(false);
+            if (runningLatency >= 0)
+            {
+                return runningLatency;
+            }
+        }
+
+        var result = -1;
+        await TestProxyDelaysBatchAsync(
+            new[] { proxyName },
+            (_, latency) => result = latency,
+            maxConcurrency: 1,
+            timeoutMs: timeoutMs,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
+    public async Task TestProxyDelaysBatchAsync(
+        IReadOnlyList<string> proxyNames,
+        Action<string, int> onResult,
+        int maxConcurrency = 8,
+        int timeoutMs = 5000,
+        CancellationToken cancellationToken = default)
+    {
+        var distinctNames = proxyNames
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        if (distinctNames.Count == 0)
+        {
+            return;
+        }
+
+        var concurrency = Math.Clamp(maxConcurrency, 1, 16);
+
+        // Fast path: when the core is already running, query its Clash API directly with zero extra processes.
+        if (_processService.IsRunning)
+        {
+            using var semaphore = new SemaphoreSlim(concurrency);
+            var tasks = distinctNames.Select(async name =>
+            {
+                await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    var delay = await _apiClient.TestDelayAsync(name, timeoutMs, cancellationToken).ConfigureAwait(false);
+                    onResult(name, delay);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    onResult(name, -1);
+                }
+                finally
+                {
+                    semaphore.Release();
+                }
+            });
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+            return;
+        }
+
+        // Offline path: launch ONE shared temporary Mihomo instance with an isolated working directory.
+        var allProxies = _proxyCatalogStore.LoadProxyDefinitions();
+        var selectedProxies = CollectProxiesWithDialerDependencies(allProxies, distinctNames);
+        if (selectedProxies.Count == 0)
+        {
+            foreach (var name in distinctNames)
+            {
+                onResult(name, -1);
+            }
+
+            return;
+        }
+
+        var loadedNames = selectedProxies
+            .Select(RoutingDefaults.OutboundName)
+            .ToHashSet(StringComparer.Ordinal);
+
+        await using var session = await TemporaryMihomoSession.StartAsync(
+            ResolveMihomoExecutable(_settingsStore.Settings),
+            _serializer,
+            selectedProxies,
+            defaultTarget: selectedProxies.Select(RoutingDefaults.OutboundName).First(),
+            cancellationToken).ConfigureAwait(false);
+
+        if (session is null)
+        {
+            foreach (var name in distinctNames)
+            {
+                onResult(name, -1);
+            }
+
+            return;
+        }
+
+        using var offlineSemaphore = new SemaphoreSlim(concurrency);
+        var offlineTasks = distinctNames.Select(async name =>
+        {
+            if (!loadedNames.Contains(name))
+            {
+                onResult(name, -1);
+                return;
+            }
+
+            await offlineSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var delay = await _apiClient.TestDelayAsync(
+                    session.ApiBaseUri,
+                    session.ApiSecret,
+                    name,
+                    timeoutMs,
+                    cancellationToken).ConfigureAwait(false);
+                onResult(name, delay);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                onResult(name, -1);
+            }
+            finally
+            {
+                offlineSemaphore.Release();
+            }
+        });
+
+        await Task.WhenAll(offlineTasks).ConfigureAwait(false);
     }
 
     public async Task<double> TestProxyDownloadSpeedMegabytesPerSecondAsync(
@@ -80,222 +216,71 @@ public sealed class LatencyTestService
         long maxBytes = 5_000_000,
         CancellationToken cancellationToken = default)
     {
-        return await TestSpeedWithTemporaryMihomoAsync(proxyName, timeoutMs, maxBytes, cancellationToken)
+        if (string.IsNullOrWhiteSpace(proxyName))
+        {
+            return -1;
+        }
+
+        var allProxies = _proxyCatalogStore.LoadProxyDefinitions();
+        var proxies = CollectProxiesWithDialerDependencies(allProxies, new[] { proxyName });
+        if (proxies.Count == 0)
+        {
+            return -1;
+        }
+
+        await using var session = await TemporaryMihomoSession.StartAsync(
+            ResolveMihomoExecutable(_settingsStore.Settings),
+            _serializer,
+            proxies,
+            defaultTarget: proxyName,
+            cancellationToken).ConfigureAwait(false);
+
+        if (session is null)
+        {
+            return -1;
+        }
+
+        return await TestDownloadSpeedThroughProxyAsync(session.MixedPort, timeoutMs, maxBytes, cancellationToken)
             .ConfigureAwait(false);
     }
 
-    private async Task<int> TestWithTemporaryMihomoAsync(string proxyName, int timeoutMs, CancellationToken cancellationToken)
+    private static List<Dictionary<string, object>> CollectProxiesWithDialerDependencies(
+        IReadOnlyList<Dictionary<string, object>> allProxies,
+        IEnumerable<string> requestedNames)
     {
-        if (string.IsNullOrWhiteSpace(proxyName))
+        var byName = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+        foreach (var proxy in allProxies)
         {
-            return -1;
-        }
-
-        var corePath = ResolveMihomoExecutable(_settingsStore.Settings);
-        if (!File.Exists(corePath))
-        {
-            return -1;
-        }
-
-        var proxy = FindProxyDefinition(proxyName);
-        if (proxy is null)
-        {
-            return -1;
-        }
-
-        var tempDirectory = Path.Combine(AppPaths.DataDirectory, "tmp");
-        var configPath = Path.Combine(tempDirectory, $"latency-test-{Guid.NewGuid():N}.yaml");
-        var mixedPort = GetFreeTcpPort();
-        var apiPort = GetFreeTcpPort();
-        var dnsPort = GetFreeTcpPort();
-        var output = new StringBuilder();
-
-        Process? process = null;
-        try
-        {
-            Directory.CreateDirectory(tempDirectory);
-            var config = BuildTemporaryMihomoConfig(proxy, mixedPort, apiPort, dnsPort);
-            AtomicFile.WriteAllText(configPath, _serializer.Serialize(config), new UTF8Encoding(false));
-
-            process = new Process
+            var name = RoutingDefaults.OutboundName(proxy);
+            if (!string.IsNullOrWhiteSpace(name) && !byName.ContainsKey(name))
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = corePath,
-                    Arguments = $"-f \"{configPath}\" -d \"{AppPaths.DataDirectory}\"",
-                    WorkingDirectory = AppPaths.DataDirectory,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                },
-                EnableRaisingEvents = true
-            };
-
-            process.OutputDataReceived += (_, e) => AppendOutput(output, e.Data);
-            process.ErrorDataReceived += (_, e) => AppendOutput(output, e.Data);
-
-            if (!process.Start())
-            {
-                return -1;
+                byName[name] = proxy;
             }
-
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-
-            if (process.HasExited)
-            {
-                LogTemporaryFailure(proxyName, "temporary core exited before URL test", output);
-                return -1;
-            }
-
-            if (!await WaitForTcpPortAsync(mixedPort, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
-            {
-                LogTemporaryFailure(proxyName, "temporary core did not open mixed port before URL test", output);
-                return -1;
-            }
-
-            var latency = await TestUrlsThroughProxyAsync(mixedPort, timeoutMs, cancellationToken).ConfigureAwait(false);
-            if (latency < 0)
-            {
-                LogTemporaryFailure(proxyName, "all URL candidates failed", output);
-            }
-
-            return latency;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            CrashLogger.Log(ex, "LatencyTestService: Temporary Mihomo test");
-            return -1;
-        }
-        finally
-        {
-            await StopProcessAsync(process).ConfigureAwait(false);
-            TryDelete(configPath);
-        }
-    }
-
-    private async Task<double> TestSpeedWithTemporaryMihomoAsync(
-        string proxyName,
-        int timeoutMs,
-        long maxBytes,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(proxyName))
-        {
-            return -1;
         }
 
-        var corePath = ResolveMihomoExecutable(_settingsStore.Settings);
-        if (!File.Exists(corePath))
+        var result = new List<Dictionary<string, object>>();
+        var added = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>(requestedNames);
+
+        while (queue.Count > 0)
         {
-            return -1;
-        }
-
-        var proxy = FindProxyDefinition(proxyName);
-        if (proxy is null)
-        {
-            return -1;
-        }
-
-        var tempDirectory = Path.Combine(AppPaths.DataDirectory, "tmp");
-        var configPath = Path.Combine(tempDirectory, $"speed-test-{Guid.NewGuid():N}.yaml");
-        var mixedPort = GetFreeTcpPort();
-        var apiPort = GetFreeTcpPort();
-        var dnsPort = GetFreeTcpPort();
-        var output = new StringBuilder();
-
-        Process? process = null;
-        try
-        {
-            Directory.CreateDirectory(tempDirectory);
-            var config = BuildTemporaryMihomoConfig(proxy, mixedPort, apiPort, dnsPort);
-            AtomicFile.WriteAllText(configPath, _serializer.Serialize(config), new UTF8Encoding(false));
-
-            process = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = corePath,
-                    Arguments = $"-f \"{configPath}\" -d \"{AppPaths.DataDirectory}\"",
-                    WorkingDirectory = AppPaths.DataDirectory,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                },
-                EnableRaisingEvents = true
-            };
-
-            process.OutputDataReceived += (_, e) => AppendOutput(output, e.Data);
-            process.ErrorDataReceived += (_, e) => AppendOutput(output, e.Data);
-
-            if (!process.Start())
-            {
-                return -1;
-            }
-
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-
-            if (process.HasExited)
-            {
-                LogTemporaryFailure(proxyName, "temporary core exited before speed test", output);
-                return -1;
-            }
-
-            if (!await WaitForTcpPortAsync(mixedPort, TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
-            {
-                LogTemporaryFailure(proxyName, "temporary core did not open mixed port before speed test", output);
-                return -1;
-            }
-
-            var speed = await TestDownloadSpeedThroughProxyAsync(mixedPort, timeoutMs, maxBytes, cancellationToken)
-                .ConfigureAwait(false);
-            if (speed < 0)
-            {
-                LogTemporaryFailure(proxyName, "all speed test candidates failed", output);
-            }
-
-            return speed;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            CrashLogger.Log(ex, "LatencyTestService: Temporary Mihomo speed test");
-            return -1;
-        }
-        finally
-        {
-            await StopProcessAsync(process).ConfigureAwait(false);
-            TryDelete(configPath);
-        }
-    }
-
-    private Dictionary<string, object>? FindProxyDefinition(string proxyName)
-    {
-        foreach (var proxy in _proxyCatalogStore.LoadProxyDefinitions())
-        {
-            if (!proxy.TryGetValue("name", out var nameValue))
+            var name = queue.Dequeue();
+            if (!added.Add(name) || !byName.TryGetValue(name, out var proxy))
             {
                 continue;
             }
 
-            var name = nameValue?.ToString() ?? string.Empty;
-            if (string.Equals(name, proxyName, StringComparison.Ordinal))
+            result.Add(new Dictionary<string, object>(proxy, StringComparer.OrdinalIgnoreCase));
+
+            if (proxy.TryGetValue("dialer-proxy", out var dialerObj) && dialerObj is string dialerName
+                && !string.IsNullOrWhiteSpace(dialerName)
+                && !dialerName.Equals("DIRECT", StringComparison.OrdinalIgnoreCase))
             {
-                return new Dictionary<string, object>(proxy, StringComparer.OrdinalIgnoreCase);
+                queue.Enqueue(dialerName);
             }
         }
 
-        return null;
+        return result;
     }
 
     private static string ResolveMihomoExecutable(ProxyStarter.App.Models.AppSettings settings)
@@ -312,86 +297,25 @@ public sealed class LatencyTestService
         return ProxyCorePath.ResolveExecutable(CoreCatalog.Get("mihomo").RelativeExecutablePath);
     }
 
-    private static Dictionary<string, object> BuildTemporaryMihomoConfig(
-        Dictionary<string, object> proxy,
-        int mixedPort,
-        int apiPort,
-        int dnsPort)
-    {
-        var proxyName = proxy.TryGetValue("name", out var nameValue)
-            ? nameValue?.ToString() ?? "proxy"
-            : "proxy";
-
-        return new Dictionary<string, object>
-        {
-            ["mixed-port"] = mixedPort,
-            ["allow-lan"] = false,
-            ["mode"] = "rule",
-            ["log-level"] = "warning",
-            ["ipv6"] = false,
-            ["external-controller"] = $"127.0.0.1:{apiPort}",
-            ["unified-delay"] = true,
-            ["tcp-concurrent"] = true,
-            ["dns"] = MihomoDnsConfig.Build(dnsPort, "127.0.0.1"),
-            ["proxies"] = new List<Dictionary<string, object>> { proxy },
-            ["rules"] = new[] { $"MATCH,{proxyName}" }
-        };
-    }
-
-    private static async Task<int> TestUrlsThroughProxyAsync(int mixedPort, int timeoutMs, CancellationToken cancellationToken)
-    {
-        foreach (var url in UrlTestCandidates)
-        {
-            using var handler = new HttpClientHandler
-            {
-                UseProxy = true,
-                Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}")
-            };
-            using var client = new HttpClient(handler)
-            {
-                Timeout = TimeSpan.FromMilliseconds(Math.Max(1000, timeoutMs))
-            };
-
-            var watch = Stopwatch.StartNew();
-            try
-            {
-                using var response = await client.GetAsync(url, cancellationToken).ConfigureAwait(false);
-                watch.Stop();
-                if ((int)response.StatusCode < 400)
-                {
-                    return (int)watch.ElapsedMilliseconds;
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-            }
-        }
-
-        return -1;
-    }
-
     private static async Task<double> TestDownloadSpeedThroughProxyAsync(
         int mixedPort,
         int timeoutMs,
         long maxBytes,
         CancellationToken cancellationToken)
     {
+        using var handler = new SocketsHttpHandler
+        {
+            UseProxy = true,
+            Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}"),
+            PooledConnectionLifetime = TimeSpan.FromSeconds(15)
+        };
+        using var client = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromMilliseconds(Math.Max(3000, timeoutMs))
+        };
+
         foreach (var url in SpeedTestCandidates)
         {
-            using var handler = new HttpClientHandler
-            {
-                UseProxy = true,
-                Proxy = new WebProxy($"http://127.0.0.1:{mixedPort}")
-            };
-            using var client = new HttpClient(handler)
-            {
-                Timeout = TimeSpan.FromMilliseconds(Math.Max(3000, timeoutMs))
-            };
-
             try
             {
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -445,35 +369,196 @@ public sealed class LatencyTestService
         return -1;
     }
 
-    private static int GetFreeTcpPort()
+    private sealed class TemporaryMihomoSession : IAsyncDisposable
     {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        try
-        {
-            return ((IPEndPoint)listener.LocalEndpoint).Port;
-        }
-        finally
-        {
-            listener.Stop();
-        }
-    }
+        private readonly Process _process;
+        private readonly WindowsJobObject _jobObject;
+        private readonly string _workDirectory;
 
-    private static async Task<bool> WaitForTcpPortAsync(
-        int port,
-        TimeSpan timeout,
-        CancellationToken cancellationToken)
-    {
-        var deadline = DateTimeOffset.UtcNow + timeout;
-        while (DateTimeOffset.UtcNow < deadline)
+        private TemporaryMihomoSession(
+            Process process,
+            WindowsJobObject jobObject,
+            string workDirectory,
+            int mixedPort,
+            Uri apiBaseUri,
+            string apiSecret)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            _process = process;
+            _jobObject = jobObject;
+            _workDirectory = workDirectory;
+            MixedPort = mixedPort;
+            ApiBaseUri = apiBaseUri;
+            ApiSecret = apiSecret;
+        }
 
+        public int MixedPort { get; }
+        public Uri ApiBaseUri { get; }
+        public string ApiSecret { get; }
+
+        public static async Task<TemporaryMihomoSession?> StartAsync(
+            string corePath,
+            ISerializer serializer,
+            IReadOnlyList<Dictionary<string, object>> proxies,
+            string defaultTarget,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(corePath) || !File.Exists(corePath))
+            {
+                return null;
+            }
+
+            var workDirectory = Path.Combine(AppPaths.DataDirectory, "tmp", $"probe-{Guid.NewGuid():N}");
+            var configPath = Path.Combine(workDirectory, "config.yaml");
+            var (mixedPort, apiPort, dnsPort) = AllocateDistinctPorts();
+            var apiSecret = AppSettingsStore.GenerateApiSecret();
+            var jobObject = new WindowsJobObject();
+            Process? process = null;
+
+            try
+            {
+                Directory.CreateDirectory(workDirectory);
+                var config = new Dictionary<string, object>
+                {
+                    ["mixed-port"] = mixedPort,
+                    ["allow-lan"] = false,
+                    ["mode"] = "rule",
+                    ["log-level"] = "warning",
+                    ["ipv6"] = false,
+                    ["external-controller"] = $"127.0.0.1:{apiPort}",
+                    ["secret"] = apiSecret,
+                    ["unified-delay"] = true,
+                    ["tcp-concurrent"] = true,
+                    ["dns"] = MihomoDnsConfig.Build(dnsPort, "127.0.0.1", geoIpFiltering: false),
+                    ["proxies"] = proxies,
+                    ["rules"] = new[] { $"MATCH,{defaultTarget}" }
+                };
+
+                AtomicFile.WriteAllText(configPath, serializer.Serialize(config), new UTF8Encoding(false));
+
+                process = new Process
+                {
+                    StartInfo = new ProcessStartInfo
+                    {
+                        FileName = corePath,
+                        Arguments = $"-f \"{configPath}\" -d \"{workDirectory}\"",
+                        WorkingDirectory = workDirectory,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                        CreateNoWindow = true
+                    },
+                    EnableRaisingEvents = true
+                };
+
+                // Drain streams so the temporary process can never block on full stdout/stderr pipes.
+                process.OutputDataReceived += (_, _) => { };
+                process.ErrorDataReceived += (_, _) => { };
+
+                if (!process.Start())
+                {
+                    process.Dispose();
+                    jobObject.Dispose();
+                    TryDeleteDirectory(workDirectory);
+                    return null;
+                }
+
+                jobObject.TryAssignProcess(process);
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+
+                var ready = await WaitForPortsAsync(process, mixedPort, apiPort, TimeSpan.FromSeconds(6), cancellationToken)
+                    .ConfigureAwait(false);
+                if (!ready)
+                {
+                    await StopProcessAsync(process).ConfigureAwait(false);
+                    jobObject.Dispose();
+                    TryDeleteDirectory(workDirectory);
+                    return null;
+                }
+
+                return new TemporaryMihomoSession(
+                    process,
+                    jobObject,
+                    workDirectory,
+                    mixedPort,
+                    new Uri($"http://127.0.0.1:{apiPort}/"),
+                    apiSecret);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                await StopProcessAsync(process).ConfigureAwait(false);
+                jobObject.Dispose();
+                TryDeleteDirectory(workDirectory);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.Log(ex, "LatencyTestService: Temporary Mihomo start failed");
+                await StopProcessAsync(process).ConfigureAwait(false);
+                jobObject.Dispose();
+                TryDeleteDirectory(workDirectory);
+                return null;
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await StopProcessAsync(_process).ConfigureAwait(false);
+            _jobObject.Dispose();
+            TryDeleteDirectory(_workDirectory);
+        }
+
+        private static (int MixedPort, int ApiPort, int DnsPort) AllocateDistinctPorts()
+        {
+            using var l1 = new TcpListener(IPAddress.Loopback, 0);
+            using var l2 = new TcpListener(IPAddress.Loopback, 0);
+            using var l3 = new TcpListener(IPAddress.Loopback, 0);
+            l1.Start();
+            l2.Start();
+            l3.Start();
+            return (
+                ((IPEndPoint)l1.LocalEndpoint).Port,
+                ((IPEndPoint)l2.LocalEndpoint).Port,
+                ((IPEndPoint)l3.LocalEndpoint).Port);
+        }
+
+        private static async Task<bool> WaitForPortsAsync(
+            Process process,
+            int mixedPort,
+            int apiPort,
+            TimeSpan timeout,
+            CancellationToken cancellationToken)
+        {
+            var deadline = DateTimeOffset.UtcNow + timeout;
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (process.HasExited)
+                {
+                    return false;
+                }
+
+                if (await TryConnectAsync(apiPort, cancellationToken).ConfigureAwait(false)
+                    && await TryConnectAsync(mixedPort, cancellationToken).ConfigureAwait(false))
+                {
+                    return true;
+                }
+
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
+
+            return false;
+        }
+
+        private static async Task<bool> TryConnectAsync(int port, CancellationToken cancellationToken)
+        {
             try
             {
                 using var client = new TcpClient();
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(300);
+                timeoutCts.CancelAfter(250);
                 await client.ConnectAsync(IPAddress.Loopback, port, timeoutCts.Token).ConfigureAwait(false);
                 return true;
             }
@@ -483,79 +568,47 @@ public sealed class LatencyTestService
             }
             catch
             {
-                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+                return false;
             }
         }
 
-        return false;
-    }
-
-    private static void AppendOutput(StringBuilder output, string? line)
-    {
-        if (string.IsNullOrWhiteSpace(line))
+        private static async Task StopProcessAsync(Process? process)
         {
-            return;
-        }
-
-        lock (output)
-        {
-            output.AppendLine(line);
-            if (output.Length > 12000)
+            if (process is null)
             {
-                output.Remove(0, output.Length - 8000);
+                return;
             }
-        }
-    }
 
-    private static void LogTemporaryFailure(string proxyName, string reason, StringBuilder output)
-    {
-        string tail;
-        lock (output)
-        {
-            tail = output.ToString();
-        }
-
-        CrashLogger.Log(
-            new InvalidOperationException($"{reason}: {proxyName}\n{tail}"),
-            "LatencyTestService: Temporary Mihomo test failed");
-    }
-
-    private static async Task StopProcessAsync(Process? process)
-    {
-        if (process is null)
-        {
-            return;
-        }
-
-        try
-        {
-            if (!process.HasExited)
+            try
             {
-                process.Kill(entireProcessTree: true);
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                }
             }
-        }
-        catch
-        {
-        }
-        finally
-        {
-            process.Dispose();
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
+            catch
             {
-                File.Delete(path);
+            }
+            finally
+            {
+                process.Dispose();
             }
         }
-        catch
+
+        private static void TryDeleteDirectory(string path)
         {
+            try
+            {
+                if (Directory.Exists(path))
+                {
+                    Directory.Delete(path, recursive: true);
+                }
+            }
+            catch
+            {
+            }
         }
     }
 }

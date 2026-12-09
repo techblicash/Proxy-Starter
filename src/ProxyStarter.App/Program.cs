@@ -18,7 +18,14 @@ public static class Program
             CrashLogger.Log(ex, "Startup: Velopack");
         }
 
-        var app = new App();
+        using var singleInstance = SingleInstanceService.Acquire(args);
+        if (!singleInstance.IsPrimaryInstance)
+        {
+            singleInstance.NotifyExistingInstance();
+            return;
+        }
+
+        var app = new App(singleInstance);
         app.InitializeComponent();
         app.Run();
     }

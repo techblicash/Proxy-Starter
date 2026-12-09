@@ -15,8 +15,11 @@ public sealed class SubscriptionStore
 
     private readonly string _subscriptionsPath;
     private readonly object _sync = new();
+    private List<SubscriptionProfile>? _cachedProfiles;
 
     public string? SelectedProfileId { get; set; }
+
+    public event EventHandler? SubscriptionsChanged;
 
     public SubscriptionStore()
     {
@@ -27,6 +30,11 @@ public sealed class SubscriptionStore
     {
         lock (_sync)
         {
+            if (_cachedProfiles is not null)
+            {
+                return CloneProfiles(_cachedProfiles);
+            }
+
             foreach (var json in AtomicFile.ReadTextCandidates(_subscriptionsPath))
             {
                 try
@@ -48,9 +56,10 @@ public sealed class SubscriptionStore
                         }
                     }
 
+                    _cachedProfiles = CloneProfiles(profiles);
                     if (updated)
                     {
-                        Save(profiles);
+                        SaveInternal(profiles);
                     }
 
                     return profiles;
@@ -61,6 +70,7 @@ public sealed class SubscriptionStore
                 }
             }
 
+            _cachedProfiles = new List<SubscriptionProfile>();
             return new List<SubscriptionProfile>();
         }
     }
@@ -69,8 +79,39 @@ public sealed class SubscriptionStore
     {
         lock (_sync)
         {
-            var json = JsonSerializer.Serialize(profiles, Options);
-            AtomicFile.WriteAllText(_subscriptionsPath, json);
+            var list = new List<SubscriptionProfile>(profiles);
+            SaveInternal(list);
+            _cachedProfiles = CloneProfiles(list);
         }
+
+        SubscriptionsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void SaveInternal(List<SubscriptionProfile> profiles)
+    {
+        var json = JsonSerializer.Serialize(profiles, Options);
+        AtomicFile.WriteAllText(_subscriptionsPath, json);
+    }
+
+    private static List<SubscriptionProfile> CloneProfiles(List<SubscriptionProfile> profiles)
+    {
+        var result = new List<SubscriptionProfile>(profiles.Count);
+        foreach (var profile in profiles)
+        {
+            result.Add(new SubscriptionProfile
+            {
+                Id = profile.Id,
+                Name = profile.Name,
+                Url = profile.Url,
+                IsEnabled = profile.IsEnabled,
+                AutoUpdateEnabled = profile.AutoUpdateEnabled,
+                AutoUpdateIntervalMinutes = profile.AutoUpdateIntervalMinutes,
+                NodeCount = profile.NodeCount,
+                LastUpdated = profile.LastUpdated,
+                IsActive = profile.IsActive
+            });
+        }
+
+        return result;
     }
 }

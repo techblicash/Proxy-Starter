@@ -12,7 +12,7 @@ using ProxyStarter.App.Services;
 
 namespace ProxyStarter.App.ViewModels;
 
-public partial class SettingsViewModel : ObservableObject
+public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
 {
     private readonly AppSettingsStore _settingsStore;
     private readonly MihomoLogService _logService;
@@ -24,16 +24,17 @@ public partial class SettingsViewModel : ObservableObject
     private readonly IDialogService _dialogService;
     private readonly CoreDownloadService _coreDownloadService;
     private readonly SoftwareUpdateService _softwareUpdateService;
+    private readonly MainWindowViewModel _mainWindowViewModel;
     private bool _isLoading;
 
     [ObservableProperty]
-    private string _coreType;
+    private string _coreType = string.Empty;
 
     [ObservableProperty]
-    private string _corePath;
+    private string _corePath = string.Empty;
 
     [ObservableProperty]
-    private string _configPath;
+    private string _configPath = string.Empty;
 
     [ObservableProperty]
     private int _mixedPort;
@@ -48,16 +49,19 @@ public partial class SettingsViewModel : ObservableObject
     private int _apiPort;
 
     [ObservableProperty]
-    private string _apiSecret;
+    private string _apiSecret = string.Empty;
 
     [ObservableProperty]
     private bool _allowLan;
 
     [ObservableProperty]
+    private bool _systemProxyEnabled = true;
+
+    [ObservableProperty]
     private bool _tunEnabled;
 
     [ObservableProperty]
-    private string _logLevel;
+    private string _logLevel = "info";
 
     [ObservableProperty]
     private int _logRetentionCount;
@@ -72,20 +76,20 @@ public partial class SettingsViewModel : ObservableObject
     private bool _hideToTrayOnWindowsStartup;
 
     [ObservableProperty]
-    private string _updateFeedUrl;
+    private string _updateFeedUrl = string.Empty;
 
     [ObservableProperty]
-    private string _currentVersion;
+    private string _currentVersion = string.Empty;
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(CheckSoftwareUpdateCommand))]
     private bool _isCheckingSoftwareUpdate;
 
     [ObservableProperty]
-    private string _softwareUpdateStatus;
+    private string _softwareUpdateStatus = string.Empty;
 
     [ObservableProperty]
-    private string _theme;
+    private string _theme = "Light";
 
     [ObservableProperty]
     private int _paneAcrylicOpacity;
@@ -97,7 +101,7 @@ public partial class SettingsViewModel : ObservableObject
     private int _fontSize;
 
     [ObservableProperty]
-    private string _blockedSites;
+    private string _blockedSites = string.Empty;
 
     [ObservableProperty]
     private int _downloadLimitKbps;
@@ -106,7 +110,7 @@ public partial class SettingsViewModel : ObservableObject
     private int _uploadLimitKbps;
 
     [ObservableProperty]
-    private string _language;
+    private string _language = "English";
 
     [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(DownloadSelectedCoreCommand))]
@@ -114,7 +118,7 @@ public partial class SettingsViewModel : ObservableObject
     private bool _isCoreDownloading;
 
     [ObservableProperty]
-    private string _coreDownloadStatus;
+    private string _coreDownloadStatus = string.Empty;
 
     public ObservableCollection<CoreDefinition> CoreTypes { get; } = new(CoreCatalog.All);
 
@@ -149,7 +153,8 @@ public partial class SettingsViewModel : ObservableObject
         QosPolicyService qosPolicyService,
         IDialogService dialogService,
         CoreDownloadService coreDownloadService,
-        SoftwareUpdateService softwareUpdateService)
+        SoftwareUpdateService softwareUpdateService,
+        MainWindowViewModel mainWindowViewModel)
     {
         _settingsStore = settingsStore;
         _logService = logService;
@@ -161,33 +166,63 @@ public partial class SettingsViewModel : ObservableObject
         _dialogService = dialogService;
         _coreDownloadService = coreDownloadService;
         _softwareUpdateService = softwareUpdateService;
+        _mainWindowViewModel = mainWindowViewModel;
 
-        var settings = settingsStore.Settings;
-        _coreType = settings.CoreType;
-        _corePath = settings.CorePath;
-        _configPath = settings.ConfigPath;
-        _mixedPort = settings.MixedPort;
-        _httpPort = settings.HttpPort;
-        _socksPort = settings.SocksPort;
-        _apiPort = settings.ApiPort;
-        _apiSecret = settings.ApiSecret;
-        _allowLan = settings.AllowLan;
-        _tunEnabled = settings.TunEnabled;
-        _logLevel = settings.LogLevel;
-        _logRetentionCount = settings.LogRetentionCount;
-        _autoStart = _autoStartService.IsEnabled();
-        _updateFeedUrl = settings.UpdateFeedUrl ?? string.Empty;
-        _currentVersion = _softwareUpdateService.CurrentVersion;
-        _softwareUpdateStatus = $"Current version: {_currentVersion}";
-        _theme = settings.Theme;
-        _paneAcrylicOpacity = settings.PaneAcrylicOpacity;
-        _contentAcrylicOpacity = settings.ContentAcrylicOpacity;
-        _fontSize = settings.FontSize;
-        _blockedSites = settings.BlockedSites ?? string.Empty;
-        _downloadLimitKbps = settings.DownloadLimitKbps;
-        _uploadLimitKbps = settings.UploadLimitKbps;
-        _language = string.IsNullOrWhiteSpace(settings.Language) ? "English" : settings.Language;
-        _coreDownloadStatus = BuildInstalledCoreStatus();
+        LoadFromSettingsStore();
+    }
+
+    public void OnPageActivated()
+    {
+        LoadFromSettingsStore();
+    }
+
+    public void OnPageDeactivated()
+    {
+    }
+
+    private void LoadFromSettingsStore()
+    {
+        _isLoading = true;
+        try
+        {
+            var settings = _settingsStore.Settings;
+
+            CoreType = settings.CoreType;
+            CorePath = settings.CorePath;
+            ConfigPath = settings.ConfigPath;
+            MixedPort = settings.MixedPort;
+            HttpPort = settings.HttpPort;
+            SocksPort = settings.SocksPort;
+            ApiPort = settings.ApiPort;
+            ApiSecret = settings.ApiSecret;
+            AllowLan = settings.AllowLan;
+            SystemProxyEnabled = settings.SystemProxyEnabled;
+            TunEnabled = settings.TunEnabled;
+            LogLevel = settings.LogLevel;
+            LogRetentionCount = settings.LogRetentionCount;
+            AutoStart = _autoStartService.IsEnabled();
+            AutoStartCore = settings.AutoStartCore;
+            HideToTrayOnWindowsStartup = settings.HideToTrayOnWindowsStartup;
+            UpdateFeedUrl = settings.UpdateFeedUrl ?? string.Empty;
+            CurrentVersion = _softwareUpdateService.CurrentVersion;
+            if (string.IsNullOrWhiteSpace(SoftwareUpdateStatus))
+            {
+                SoftwareUpdateStatus = $"Current version: {CurrentVersion}";
+            }
+            Theme = settings.Theme;
+            PaneAcrylicOpacity = settings.PaneAcrylicOpacity;
+            ContentAcrylicOpacity = settings.ContentAcrylicOpacity;
+            FontSize = settings.FontSize;
+            BlockedSites = settings.BlockedSites ?? string.Empty;
+            DownloadLimitKbps = settings.DownloadLimitKbps;
+            UploadLimitKbps = settings.UploadLimitKbps;
+            Language = string.IsNullOrWhiteSpace(settings.Language) ? "English" : settings.Language;
+            CoreDownloadStatus = BuildInstalledCoreStatus();
+        }
+        finally
+        {
+            _isLoading = false;
+        }
     }
 
     partial void OnCoreTypeChanged(string value)
@@ -224,6 +259,7 @@ public partial class SettingsViewModel : ObservableObject
                 || settings.ApiPort != ApiPort
                 || settings.ApiSecret != ApiSecret
                 || settings.AllowLan != AllowLan
+                || settings.SystemProxyEnabled != SystemProxyEnabled
                 || settings.LogLevel != LogLevel
                 || settings.BlockedSites != BlockedSites
                 || settings.TunEnabled != TunEnabled;
@@ -241,6 +277,7 @@ public partial class SettingsViewModel : ObservableObject
             settings.ApiPort = ApiPort;
             settings.ApiSecret = ApiSecret;
             settings.AllowLan = AllowLan;
+            settings.SystemProxyEnabled = SystemProxyEnabled;
             settings.TunEnabled = TunEnabled;
             settings.LogLevel = LogLevel;
             settings.LogRetentionCount = Math.Clamp(LogRetentionCount, 1, MihomoLogService.MaxRetentionLimit);
@@ -282,7 +319,7 @@ public partial class SettingsViewModel : ObservableObject
                     var relaunched = await RequestElevationForTunAsync();
                     if (relaunched)
                     {
-                        Application.Current?.Shutdown();
+                        await _mainWindowViewModel.RequestShutdownAsync();
                         return;
                     }
 
@@ -305,47 +342,62 @@ public partial class SettingsViewModel : ObservableObject
     [RelayCommand]
     private void Reload()
     {
-        _isLoading = true;
-        try
-        {
-            _settingsStore.Reload();
-            var settings = _settingsStore.Settings;
-
-            CoreType = settings.CoreType;
-            CorePath = settings.CorePath;
-            ConfigPath = settings.ConfigPath;
-            MixedPort = settings.MixedPort;
-            HttpPort = settings.HttpPort;
-            SocksPort = settings.SocksPort;
-            ApiPort = settings.ApiPort;
-            ApiSecret = settings.ApiSecret;
-            AllowLan = settings.AllowLan;
-            TunEnabled = settings.TunEnabled;
-            LogLevel = settings.LogLevel;
-            LogRetentionCount = settings.LogRetentionCount;
-            AutoStart = _autoStartService.IsEnabled();
-            AutoStartCore = settings.AutoStartCore;
-            HideToTrayOnWindowsStartup = settings.HideToTrayOnWindowsStartup;
-            UpdateFeedUrl = settings.UpdateFeedUrl ?? string.Empty;
-            CurrentVersion = _softwareUpdateService.CurrentVersion;
-            SoftwareUpdateStatus = $"Current version: {CurrentVersion}";
-            Theme = settings.Theme;
-            PaneAcrylicOpacity = settings.PaneAcrylicOpacity;
-            ContentAcrylicOpacity = settings.ContentAcrylicOpacity;
-            FontSize = settings.FontSize;
-            BlockedSites = settings.BlockedSites ?? string.Empty;
-            DownloadLimitKbps = settings.DownloadLimitKbps;
-            UploadLimitKbps = settings.UploadLimitKbps;
-            Language = string.IsNullOrWhiteSpace(settings.Language) ? "English" : settings.Language;
-            CoreDownloadStatus = BuildInstalledCoreStatus();
-        }
-        finally
-        {
-            _isLoading = false;
-        }
+        _settingsStore.Reload();
+        SoftwareUpdateStatus = string.Empty;
+        LoadFromSettingsStore();
 
         _themeService.ApplyTheme(Theme);
         _localizationService.ApplyLanguage(Language);
+    }
+
+    [RelayCommand]
+    private void BrowseCorePath()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "Executable (*.exe)|*.exe|All files (*.*)|*.*",
+            CheckFileExists = true
+        };
+
+        var resolved = ProxyCorePath.ResolveExecutable(CorePath);
+        var dir = Path.GetDirectoryName(resolved);
+        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+        {
+            dialog.InitialDirectory = dir;
+        }
+
+        if (dialog.ShowDialog() == true)
+        {
+            CorePath = dialog.FileName;
+        }
+    }
+
+    [RelayCommand]
+    private void BrowseConfigPath()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "Config files (*.yaml;*.yml;*.json)|*.yaml;*.yml;*.json|All files (*.*)|*.*",
+            CheckFileExists = false
+        };
+
+        var resolved = ProxyCorePath.ResolveDataPath(ConfigPath);
+        var dir = Path.GetDirectoryName(resolved);
+        if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+        {
+            dialog.InitialDirectory = dir;
+        }
+
+        if (dialog.ShowDialog() == true)
+        {
+            ConfigPath = dialog.FileName;
+        }
+    }
+
+    [RelayCommand]
+    private void GenerateApiSecret()
+    {
+        ApiSecret = AppSettingsStore.GenerateApiSecret();
     }
 
     [RelayCommand(CanExecute = nameof(CanDownloadCore))]
@@ -504,8 +556,8 @@ public partial class SettingsViewModel : ObservableObject
     private async Task<bool> RequestElevationForTunAsync()
     {
         var confirmed = await _dialogService.ShowConfirmAsync(
-            "TUN Requires Administrator",
-            "TUN mode requires administrator privileges. Restart as administrator now?");
+            _localizationService.GetString("Text_TunElevationTitle", "TUN Requires Administrator"),
+            _localizationService.GetString("Text_TunElevationBody", "TUN mode requires administrator privileges. Restart Proxy Starter as administrator now?"));
 
         if (!confirmed)
         {

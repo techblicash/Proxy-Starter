@@ -64,6 +64,12 @@ public sealed class ConnectionMonitorService : IDisposable
         var token = _cts?.Token ?? CancellationToken.None;
         try
         {
+            if (!_coreController.IsRunning)
+            {
+                StatusUpdated?.Invoke(this, new ConnectionStatusSnapshot(0, 0, string.Empty, null));
+                return;
+            }
+
             var connections = await _apiClient.GetConnectionsAsync(token).ConfigureAwait(false);
             if (token.IsCancellationRequested || !_isRunning)
             {

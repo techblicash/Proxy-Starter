@@ -22,6 +22,7 @@ public partial class DashboardViewModel : ObservableObject, IPageLifecycleAware
     private readonly SubscriptionStore _subscriptionStore;
     private readonly IDialogService _dialogService;
     private readonly LocalizationService _localizationService;
+    private readonly MainWindowViewModel _mainWindowViewModel;
     private bool _isActive;
     private TrafficSnapshot _latestTraffic = new(0, 0, 0, 0);
     private ConnectionStatusSnapshot _latestStatus = new(0, 0, string.Empty, null);
@@ -81,7 +82,8 @@ public partial class DashboardViewModel : ObservableObject, IPageLifecycleAware
         ProxyCatalogStore proxyCatalogStore,
         SubscriptionStore subscriptionStore,
         IDialogService dialogService,
-        LocalizationService localizationService)
+        LocalizationService localizationService,
+        MainWindowViewModel mainWindowViewModel)
     {
         _coreController = coreController;
         _trafficMonitorService = trafficMonitorService;
@@ -91,12 +93,18 @@ public partial class DashboardViewModel : ObservableObject, IPageLifecycleAware
         _subscriptionStore = subscriptionStore;
         _dialogService = dialogService;
         _localizationService = localizationService;
+        _mainWindowViewModel = mainWindowViewModel;
 
         Mode = _settingsStore.Settings.Mode;
         LoadNetworkSettings();
         UpdateStatus();
         _coreController.RunningChanged += (_, _) => Dispatch(UpdateStatus);
         _localizationService.LanguageChanged += (_, _) => Dispatch(UpdateStatus);
+        _settingsStore.SettingsChanged += (_, _) => Dispatch(() =>
+        {
+            Mode = _settingsStore.Settings.Mode;
+            LoadNetworkSettings();
+        });
 
         // Monitors are started only while the Dashboard page is visible to reduce UI churn.
     }
@@ -111,7 +119,7 @@ public partial class DashboardViewModel : ObservableObject, IPageLifecycleAware
                 var relaunched = await RequestElevationForTunAsync();
                 if (relaunched)
                 {
-                    Application.Current?.Shutdown();
+                    await _mainWindowViewModel.RequestShutdownAsync();
                 }
 
                 return;
@@ -145,16 +153,33 @@ public partial class DashboardViewModel : ObservableObject, IPageLifecycleAware
 
             if (TunEnabled && !ElevationHelper.IsRunningAsAdministrator())
             {
-                var relaunched = await RequestElevationForTunAsync();
-                if (relaunched)
-                {
-                    Application.Current?.Shutdown();
-                }
-                else
+                var confirmed = await _dialogService.ShowConfirmAsync(
+                    _localizationService.GetString("Text_TunElevationTitle", "TUN Requires Administrator"),
+                    _localizationService.GetString("Text_TunElevationBody", "TUN mode requires administrator privileges. Restart Proxy Starter as administrator now?"));
+
+                if (!confirmed)
                 {
                     TunEnabled = settings.TunEnabled;
+                    return;
                 }
 
+                settings.MixedPort = MixedPort;
+                settings.HttpPort = HttpPort;
+                settings.SocksPort = SocksPort;
+                settings.ApiPort = ApiPort;
+                settings.TunEnabled = true;
+                _settingsStore.Save();
+
+                if (ElevationHelper.TryRestartAsAdministrator())
+                {
+                    await _mainWindowViewModel.RequestShutdownAsync();
+                    return;
+                }
+
+                settings.TunEnabled = false;
+                _settingsStore.Save();
+                TunEnabled = false;
+                await _dialogService.ShowErrorAsync(DialogError.Elevation);
                 return;
             }
 
@@ -250,6 +275,9 @@ public partial class DashboardViewModel : ObservableObject, IPageLifecycleAware
         }
 
         _isActive = true;
+        Mode = _settingsStore.Settings.Mode;
+        LoadNetworkSettings();
+        UpdateStatus();
 
         try
         {
@@ -387,8 +415,8 @@ public partial class DashboardViewModel : ObservableObject, IPageLifecycleAware
     private async Task<bool> RequestElevationForTunAsync()
     {
         var confirmed = await _dialogService.ShowConfirmAsync(
-            "TUN Requires Administrator",
-            "TUN 模式需要管理员权限。是否立即以管理员权限重启应用？");
+            _localizationService.GetString("Text_TunElevationTitle", "TUN Requires Administrator"),
+            _localizationService.GetString("Text_TunElevationBody", "TUN mode requires administrator privileges. Restart Proxy Starter as administrator now?"));
 
         if (!confirmed)
         {

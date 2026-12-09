@@ -106,6 +106,11 @@ public partial class MainWindow : FluentWindow
             NavNodes.Content = _localizationService.GetString("Text_Nodes", "Nodes");
         }
 
+        if (NavVpn is not null)
+        {
+            NavVpn.Content = _localizationService.GetString("Text_Vpn", "VPN");
+        }
+
         if (NavRules is not null)
         {
             NavRules.Content = _localizationService.GetString("Text_Rules", "Rules");

@@ -92,6 +92,7 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
             await _subscriptionService.RefreshProfileAsync(profile);
             PersistProfiles(rebuildCatalog: false);
             _subscriptionService.RebuildCatalogFromCache(Profiles);
+            await ReloadCoreBestEffortAsync();
 
             ReplaceProfiles(_subscriptionStore.Load());
 
@@ -131,6 +132,7 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
             await _subscriptionService.RefreshProfileAsync(SelectedProfile);
             PersistProfiles(rebuildCatalog: false);
             _subscriptionService.RebuildCatalogFromCache(Profiles);
+            await ReloadCoreBestEffortAsync();
             UpdateActiveProfile();
 
             await _dialogService.ShowInfoAsync("Subscription Updated", $"Fetched {SelectedProfile.NodeCount} nodes.");
@@ -181,6 +183,7 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
         }
 
         PersistProfiles(rebuildCatalog: true);
+        _ = ReloadCoreBestEffortAsync();
         UpdateActiveProfile();
     }
 
@@ -220,8 +223,8 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
 
         try
         {
-            var result = await _subscriptionService.ApplyProfileContentAsync(profile, updated);
-            if (result.Nodes.Count == 0)
+            var preview = _subscriptionService.ParsePreview(updated, profile.Name, profile.Id);
+            if (preview.Nodes.Count == 0 && !updated.Contains("proxy-providers", StringComparison.OrdinalIgnoreCase))
             {
                 var confirm = await _dialogService.ShowConfirmAsync("Parsed 0 nodes",
                     "The edited content parsed 0 nodes. Save anyway?");
@@ -231,7 +234,9 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
                 }
             }
 
+            await _subscriptionService.ApplyProfileContentAsync(profile, updated);
             PersistProfiles(rebuildCatalog: true);
+            await ReloadCoreBestEffortAsync();
             UpdateActiveProfile();
         }
         catch (Exception ex)
@@ -256,6 +261,7 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
     private async Task RefreshAllAsync()
     {
         await _subscriptionService.RefreshAllAsync();
+        await ReloadCoreBestEffortAsync();
         ReplaceProfiles(_subscriptionStore.Load());
 
         UpdateActiveProfile();
@@ -265,6 +271,7 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
     private void SaveProfiles()
     {
         PersistProfiles(rebuildCatalog: true);
+        _ = ReloadCoreBestEffortAsync();
     }
 
     [RelayCommand]
@@ -285,8 +292,22 @@ public partial class ProfilesViewModel : ObservableObject, IPageLifecycleAware
         var profile = SelectedProfile;
         SelectedProfile = null;
         Profiles.Remove(profile);
+        _cacheStore.Delete(profile.Id);
         PersistProfiles(rebuildCatalog: true);
+        await ReloadCoreBestEffortAsync();
         UpdateActiveProfile();
+    }
+
+    private async Task ReloadCoreBestEffortAsync()
+    {
+        try
+        {
+            await _coreController.ReloadIfRunningAsync();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "ProfilesViewModel: Reload running core");
+        }
     }
 
     private void OnProfilesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)

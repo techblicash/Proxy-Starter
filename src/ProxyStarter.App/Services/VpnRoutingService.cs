@@ -1,0 +1,1157 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using ProxyStarter.App.Models;
+
+namespace ProxyStarter.App.Services;
+
+/// <summary>
+/// Pure, unit-testable helper that translates a <see cref="VpnProfile"/> into
+/// split-tunnel rules, Mihomo/sing-box outbounds, DNS policies, Windows System Proxy bypass entries,
+/// Windows RAS PowerShell scripts, OpenConnect/OpenVPN arguments, and WireGuard .conf imports.
+/// </summary>
+public static class VpnRoutingService
+{
+    public const string MihomoVpnOutboundName = "VPN";
+    public const string SingBoxVpnOutboundTag = "vpn";
+    public const string SingBoxVpnDirectTag = "vpn-direct";
+    public const string SingBoxVpnDnsTag = "dns-vpn";
+
+    public static VpnRoutingPolicy BuildPolicy(VpnProfile profile, string? detectedAdapterName = null)
+    {
+        var gatewayHost = ExtractGatewayHost(profile);
+        var isGatewayIp = IPAddress.TryParse(gatewayHost, out _);
+
+        var exactDomains = new List<string>();
+        var domainSuffixes = new List<string>();
+        var domainKeywords = new List<string>();
+        var ipCidrsV4 = new List<string>();
+        var ipCidrsV6 = new List<string>();
+
+        var seenExact = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenSuffix = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenKeyword = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenV4 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenV6 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var token in SplitTokens(profile.RouteDomains))
+        {
+            if (token.StartsWith("keyword:", StringComparison.OrdinalIgnoreCase))
+            {
+                var kw = token["keyword:".Length..].Trim();
+                if (!string.IsNullOrWhiteSpace(kw) && seenKeyword.Add(kw))
+                {
+                    domainKeywords.Add(kw);
+                }
+
+                continue;
+            }
+
+            if (token.StartsWith("full:", StringComparison.OrdinalIgnoreCase))
+            {
+                var exact = NormalizeHost(token["full:".Length..]);
+                if (!string.IsNullOrWhiteSpace(exact) && seenExact.Add(exact))
+                {
+                    exactDomains.Add(exact);
+                }
+
+                continue;
+            }
+
+            if (token.StartsWith("*.", StringComparison.Ordinal) || token.StartsWith(".", StringComparison.Ordinal))
+            {
+                var suffix = NormalizeHost(token.TrimStart('*', '.'));
+                if (!string.IsNullOrWhiteSpace(suffix) && seenSuffix.Add(suffix))
+                {
+                    domainSuffixes.Add(suffix);
+                }
+
+                continue;
+            }
+
+            if (TryNormalizeCidr(token, out var cidr, out var isV6))
+            {
+                if (isV6)
+                {
+                    if (seenV6.Add(cidr))
+                    {
+                        ipCidrsV6.Add(cidr);
+                    }
+                }
+                else if (seenV4.Add(cidr))
+                {
+                    ipCidrsV4.Add(cidr);
+                }
+
+                continue;
+            }
+
+            var host = NormalizeHost(token);
+            if (!string.IsNullOrWhiteSpace(host) && seenSuffix.Add(host))
+            {
+                domainSuffixes.Add(host);
+            }
+        }
+
+        foreach (var token in SplitTokens(profile.RouteCidrs))
+        {
+            if (TryNormalizeCidr(token, out var cidr, out var isV6))
+            {
+                if (isV6)
+                {
+                    if (seenV6.Add(cidr))
+                    {
+                        ipCidrsV6.Add(cidr);
+                    }
+                }
+                else if (seenV4.Add(cidr))
+                {
+                    ipCidrsV4.Add(cidr);
+                }
+            }
+        }
+
+        var dnsServers = SplitTokens(profile.DnsServers)
+            .Where(server => !string.IsNullOrWhiteSpace(server))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var effectiveAdapter = !string.IsNullOrWhiteSpace(detectedAdapterName)
+            ? detectedAdapterName.Trim()
+            : profile.AdapterName.Trim();
+
+        return new VpnRoutingPolicy
+        {
+            Profile = profile.Clone(),
+            EffectiveAdapterName = effectiveAdapter,
+            GatewayHost = gatewayHost,
+            IsGatewayIp = isGatewayIp,
+            ExactDomains = exactDomains,
+            DomainSuffixes = domainSuffixes,
+            DomainKeywords = domainKeywords,
+            IpCidrsV4 = ipCidrsV4,
+            IpCidrsV6 = ipCidrsV6,
+            DnsServers = dnsServers
+        };
+    }
+
+    public static List<string> BuildMihomoLeadingRules(VpnRoutingPolicy policy)
+    {
+        var rules = new List<string>();
+
+        // 1. Always bypass the VPN gateway itself so the tunnel never loops through the proxy.
+        if (!string.IsNullOrWhiteSpace(policy.GatewayHost))
+        {
+            if (policy.IsGatewayIp && IPAddress.TryParse(policy.GatewayHost, out var ip))
+            {
+                var isV6 = ip.AddressFamily == AddressFamily.InterNetworkV6;
+                rules.Add(isV6
+                    ? $"IP-CIDR6,{ip}/128,DIRECT,no-resolve"
+                    : $"IP-CIDR,{ip}/32,DIRECT,no-resolve");
+            }
+            else
+            {
+                rules.Add($"DOMAIN,{policy.GatewayHost},DIRECT");
+            }
+        }
+
+        // 2. Route configured intranet domains & CIDRs through the VPN outbound (WireGuard) or OS VPN adapter (DIRECT).
+        var target = policy.UsesCoreWireGuardOutbound ? MihomoVpnOutboundName : "DIRECT";
+
+        foreach (var domain in policy.ExactDomains)
+        {
+            rules.Add($"DOMAIN,{domain},{target}");
+        }
+
+        foreach (var suffix in policy.DomainSuffixes)
+        {
+            rules.Add($"DOMAIN-SUFFIX,{suffix},{target}");
+        }
+
+        foreach (var keyword in policy.DomainKeywords)
+        {
+            rules.Add($"DOMAIN-KEYWORD,{keyword},{target}");
+        }
+
+        foreach (var cidr in policy.IpCidrsV4)
+        {
+            rules.Add($"IP-CIDR,{cidr},{target},no-resolve");
+        }
+
+        foreach (var cidr6 in policy.IpCidrsV6)
+        {
+            rules.Add($"IP-CIDR6,{cidr6},{target},no-resolve");
+        }
+
+        return rules;
+    }
+
+    public static bool TryBuildMihomoWireGuardProxy(VpnRoutingPolicy policy, out Dictionary<string, object> proxy)
+    {
+        proxy = new Dictionary<string, object>();
+        if (!policy.UsesCoreWireGuardOutbound)
+        {
+            return false;
+        }
+
+        var profile = policy.Profile;
+        var privateKey = profile.GetWireGuardPrivateKey().Trim();
+        var peerPublicKey = profile.WireGuardPeerPublicKey.Trim();
+        var server = policy.GatewayHost;
+        var port = profile.Port > 0 ? profile.Port : VpnProtocols.GetDefaultPort(VpnProtocolType.WireGuard);
+
+        if (string.IsNullOrWhiteSpace(server)
+            || string.IsNullOrWhiteSpace(privateKey)
+            || string.IsNullOrWhiteSpace(peerPublicKey))
+        {
+            return false;
+        }
+
+        var (ipv4, ipv6) = ParseWireGuardLocalIps(profile.WireGuardLocalAddress);
+        if (string.IsNullOrWhiteSpace(ipv4) && string.IsNullOrWhiteSpace(ipv6))
+        {
+            ipv4 = "10.66.0.2";
+        }
+
+        proxy = new Dictionary<string, object>
+        {
+            ["name"] = MihomoVpnOutboundName,
+            ["type"] = "wireguard",
+            ["server"] = server,
+            ["port"] = port,
+            ["private-key"] = privateKey,
+            ["public-key"] = peerPublicKey,
+            ["udp"] = true
+        };
+
+        if (!string.IsNullOrWhiteSpace(ipv4))
+        {
+            proxy["ip"] = ipv4;
+        }
+
+        if (!string.IsNullOrWhiteSpace(ipv6))
+        {
+            proxy["ipv6"] = ipv6;
+        }
+
+        var psk = profile.GetWireGuardPsk().Trim();
+        if (!string.IsNullOrWhiteSpace(psk))
+        {
+            proxy["pre-shared-key"] = psk;
+        }
+
+        if (profile.WireGuardMtu is >= 576 and <= 9000)
+        {
+            proxy["mtu"] = profile.WireGuardMtu;
+        }
+
+        var reserved = ParseWireGuardReserved(profile.WireGuardReserved);
+        if (reserved is not null)
+        {
+            proxy["reserved"] = reserved;
+        }
+
+        return true;
+    }
+
+    public static void ApplyMihomoDnsAndTunCoexistence(
+        Dictionary<string, object> dnsConfig,
+        Dictionary<string, object> tunConfig,
+        VpnRoutingPolicy policy)
+    {
+        // Exclude intranet domains from Fake-IP so corporate hosts resolve to real intranet IPs (important for SSH/RDP/SMB/SSL VPN).
+        var fakeIpFilter = new List<string>
+        {
+            "*.lan",
+            "*.local",
+            "localhost.ptlogin2.qq.com"
+        };
+
+        if (!string.IsNullOrWhiteSpace(policy.GatewayHost) && !policy.IsGatewayIp)
+        {
+            fakeIpFilter.Add(policy.GatewayHost);
+        }
+
+        foreach (var exact in policy.ExactDomains)
+        {
+            fakeIpFilter.Add(exact);
+        }
+
+        foreach (var suffix in policy.DomainSuffixes)
+        {
+            fakeIpFilter.Add($"+.{suffix}");
+        }
+
+        dnsConfig["fake-ip-filter"] = fakeIpFilter.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+        // Route intranet domain DNS lookups to the VPN's internal DNS servers.
+        if (policy.DnsServers.Count > 0 && (policy.ExactDomains.Count > 0 || policy.DomainSuffixes.Count > 0))
+        {
+            var nameserverPolicy = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            var dnsValue = policy.DnsServers.Count == 1
+                ? (object)policy.DnsServers[0]
+                : policy.DnsServers.ToArray();
+
+            foreach (var exact in policy.ExactDomains)
+            {
+                nameserverPolicy[exact] = dnsValue;
+            }
+
+            foreach (var suffix in policy.DomainSuffixes)
+            {
+                nameserverPolicy[$"+.{suffix}"] = dnsValue;
+            }
+
+            dnsConfig["nameserver-policy"] = nameserverPolicy;
+        }
+
+        // For OS-adapter VPNs (MotionPro/Array/SSTP/IKEv2/L2TP/PPTP/OpenVPN), exclude VPN subnets & gateway from proxy TUN
+        // so Windows routes them straight into the VPN adapter instead of hijacking them into proxy TUN!
+        if (policy.UsesOsAdapter)
+        {
+            var excludes = BuildOsTunnelExcludeCidrs(policy);
+            if (excludes.Count > 0)
+            {
+                tunConfig["route-exclude-address"] = excludes.ToArray();
+            }
+        }
+    }
+
+    public static bool TryBuildSingBoxWireGuardOutbound(VpnRoutingPolicy policy, out Dictionary<string, object> outbound)
+    {
+        outbound = new Dictionary<string, object>();
+        if (!policy.UsesCoreWireGuardOutbound)
+        {
+            return false;
+        }
+
+        var profile = policy.Profile;
+        var privateKey = profile.GetWireGuardPrivateKey().Trim();
+        var peerPublicKey = profile.WireGuardPeerPublicKey.Trim();
+        var server = policy.GatewayHost;
+        var port = profile.Port > 0 ? profile.Port : VpnProtocols.GetDefaultPort(VpnProtocolType.WireGuard);
+
+        if (string.IsNullOrWhiteSpace(server)
+            || string.IsNullOrWhiteSpace(privateKey)
+            || string.IsNullOrWhiteSpace(peerPublicKey))
+        {
+            return false;
+        }
+
+        var localAddresses = SplitTokens(profile.WireGuardLocalAddress)
+            .Select(EnsureHostCidr)
+            .Where(item => !string.IsNullOrWhiteSpace(item))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        if (localAddresses.Length == 0)
+        {
+            localAddresses = new[] { "10.66.0.2/32" };
+        }
+
+        outbound = new Dictionary<string, object>
+        {
+            ["type"] = "wireguard",
+            ["tag"] = SingBoxVpnOutboundTag,
+            ["server"] = server,
+            ["server_port"] = port,
+            ["local_address"] = localAddresses,
+            ["private_key"] = privateKey,
+            ["peer_public_key"] = peerPublicKey
+        };
+
+        var psk = profile.GetWireGuardPsk().Trim();
+        if (!string.IsNullOrWhiteSpace(psk))
+        {
+            outbound["pre_shared_key"] = psk;
+        }
+
+        if (profile.WireGuardMtu is >= 576 and <= 9000)
+        {
+            outbound["mtu"] = profile.WireGuardMtu;
+        }
+
+        var reserved = ParseWireGuardReserved(profile.WireGuardReserved);
+        if (reserved is not null)
+        {
+            outbound["reserved"] = reserved;
+        }
+
+        return true;
+    }
+
+    public static Dictionary<string, object> BuildSingBoxVpnDirectOutbound(VpnRoutingPolicy policy)
+    {
+        var outbound = new Dictionary<string, object>
+        {
+            ["type"] = "direct",
+            ["tag"] = SingBoxVpnDirectTag
+        };
+
+        if (!string.IsNullOrWhiteSpace(policy.EffectiveAdapterName))
+        {
+            outbound["bind_interface"] = policy.EffectiveAdapterName;
+        }
+
+        return outbound;
+    }
+
+    public static List<Dictionary<string, object>> BuildSingBoxLeadingRouteRules(VpnRoutingPolicy policy, string vpnTargetOutbound)
+    {
+        var rules = new List<Dictionary<string, object>>();
+
+        // 1. Always bypass VPN gateway itself directly.
+        if (!string.IsNullOrWhiteSpace(policy.GatewayHost))
+        {
+            if (policy.IsGatewayIp && IPAddress.TryParse(policy.GatewayHost, out var ip))
+            {
+                var cidr = ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"{ip}/128" : $"{ip}/32";
+                rules.Add(new Dictionary<string, object>
+                {
+                    ["ip_cidr"] = new[] { cidr },
+                    ["outbound"] = "direct"
+                });
+            }
+            else
+            {
+                rules.Add(new Dictionary<string, object>
+                {
+                    ["domain"] = new[] { policy.GatewayHost },
+                    ["outbound"] = "direct"
+                });
+            }
+        }
+
+        // 2. Domain rules -> VPN outbound.
+        if (policy.ExactDomains.Count > 0 || policy.DomainSuffixes.Count > 0 || policy.DomainKeywords.Count > 0)
+        {
+            var domainRule = new Dictionary<string, object>
+            {
+                ["outbound"] = vpnTargetOutbound
+            };
+
+            if (policy.ExactDomains.Count > 0)
+            {
+                domainRule["domain"] = policy.ExactDomains.ToArray();
+            }
+
+            if (policy.DomainSuffixes.Count > 0)
+            {
+                domainRule["domain_suffix"] = policy.DomainSuffixes.ToArray();
+            }
+
+            if (policy.DomainKeywords.Count > 0)
+            {
+                domainRule["domain_keyword"] = policy.DomainKeywords.ToArray();
+            }
+
+            rules.Add(domainRule);
+        }
+
+        // 3. IP/CIDR rules -> VPN outbound.
+        var allCidrs = policy.IpCidrsV4.Concat(policy.IpCidrsV6).ToArray();
+        if (allCidrs.Length > 0)
+        {
+            rules.Add(new Dictionary<string, object>
+            {
+                ["ip_cidr"] = allCidrs,
+                ["outbound"] = vpnTargetOutbound
+            });
+        }
+
+        return rules;
+    }
+
+    public static void ApplySingBoxDnsCoexistence(
+        Dictionary<string, object> dnsConfig,
+        VpnRoutingPolicy policy,
+        string vpnTargetOutbound)
+    {
+        if (policy.DnsServers.Count == 0
+            || (policy.ExactDomains.Count == 0 && policy.DomainSuffixes.Count == 0 && policy.DomainKeywords.Count == 0))
+        {
+            return;
+        }
+
+        if (dnsConfig.TryGetValue("servers", out var serversObj) && serversObj is List<Dictionary<string, object>> servers)
+        {
+            servers.Add(new Dictionary<string, object>
+            {
+                ["tag"] = SingBoxVpnDnsTag,
+                ["address"] = policy.DnsServers[0],
+                ["detour"] = vpnTargetOutbound
+            });
+        }
+
+        if (dnsConfig.TryGetValue("rules", out var rulesObj) && rulesObj is List<Dictionary<string, object>> rules)
+        {
+            var dnsRule = new Dictionary<string, object>
+            {
+                ["server"] = SingBoxVpnDnsTag
+            };
+
+            if (policy.ExactDomains.Count > 0)
+            {
+                dnsRule["domain"] = policy.ExactDomains.ToArray();
+            }
+
+            if (policy.DomainSuffixes.Count > 0)
+            {
+                dnsRule["domain_suffix"] = policy.DomainSuffixes.ToArray();
+            }
+
+            if (policy.DomainKeywords.Count > 0)
+            {
+                dnsRule["domain_keyword"] = policy.DomainKeywords.ToArray();
+            }
+
+            rules.Insert(0, dnsRule);
+        }
+    }
+
+    public static List<string> BuildOsTunnelExcludeCidrs(VpnRoutingPolicy policy)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (policy.IsGatewayIp && IPAddress.TryParse(policy.GatewayHost, out var ip))
+        {
+            var hostCidr = ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"{ip}/128" : $"{ip}/32";
+            if (seen.Add(hostCidr))
+            {
+                list.Add(hostCidr);
+            }
+        }
+
+        foreach (var cidr in policy.IpCidrsV4.Concat(policy.IpCidrsV6))
+        {
+            if (seen.Add(cidr))
+            {
+                list.Add(cidr);
+            }
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// Builds Windows WinINet ProxyOverride entries for OS-adapter VPNs so browsers/apps bypass
+    /// 127.0.0.1:7890 for intranet domains & subnets and route directly into the VPN adapter.
+    /// In-core WireGuard VPNs do NOT bypass the system proxy because their split routing runs inside the proxy core.
+    /// </summary>
+    public static List<string> BuildSystemProxyBypassEntries(VpnRoutingPolicy? policy)
+    {
+        var entries = new List<string>();
+        if (policy is null || !policy.UsesOsAdapter)
+        {
+            return entries;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string value)
+        {
+            if (!string.IsNullOrWhiteSpace(value) && seen.Add(value))
+            {
+                entries.Add(value);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(policy.GatewayHost))
+        {
+            Add(policy.GatewayHost);
+        }
+
+        foreach (var exact in policy.ExactDomains)
+        {
+            Add(exact);
+        }
+
+        foreach (var suffix in policy.DomainSuffixes)
+        {
+            Add(suffix);
+            Add($"*.{suffix}");
+        }
+
+        foreach (var cidr in policy.IpCidrsV4)
+        {
+            var wildcard = ConvertIpv4CidrToWinInetWildcard(cidr);
+            if (!string.IsNullOrWhiteSpace(wildcard))
+            {
+                Add(wildcard);
+            }
+        }
+
+        return entries;
+    }
+
+    public static string BuildWindowsRasConnectionName(VpnProfile profile)
+    {
+        var safe = new string(profile.Name
+            .Where(ch => char.IsLetterOrDigit(ch) || ch is '-' or '_' or ' ')
+            .ToArray())
+            .Trim();
+
+        if (string.IsNullOrWhiteSpace(safe))
+        {
+            safe = profile.Id.Length > 8 ? profile.Id[..8] : profile.Id;
+        }
+
+        return $"ProxyStarter-{safe}";
+    }
+
+    /// <summary>
+    /// Generates a safe PowerShell script to provision a Windows Native RAS VPN connection
+    /// (SSTP / IKEv2 / L2TP/IPsec / PPTP) with -SplitTunneling enabled so it never hijacks the default gateway.
+    /// </summary>
+    public static string BuildWindowsRasProvisionScript(VpnProfile profile, VpnRoutingPolicy policy)
+    {
+        var connectionName = BuildWindowsRasConnectionName(profile);
+        var tunnelType = VpnProtocols.GetWindowsTunnelType(profile.Protocol);
+        var server = policy.GatewayHost;
+        var psk = profile.GetPreSharedKey();
+
+        var sb = new StringBuilder();
+        sb.AppendLine("$ErrorActionPreference = 'Stop'");
+        sb.AppendLine($"$name = {EscapePowerShellSingleQuoted(connectionName)}");
+        sb.AppendLine($"$server = {EscapePowerShellSingleQuoted(server)}");
+        sb.AppendLine("$existing = Get-VpnConnection -Name $name -ErrorAction SilentlyContinue");
+        sb.AppendLine("if ($existing) { Remove-VpnConnection -Name $name -Force -PassThru | Out-Null }");
+
+        var addCmd = new StringBuilder();
+        addCmd.Append($"Add-VpnConnection -Name $name -ServerAddress $server -TunnelType {tunnelType} -EncryptionLevel Optional -RememberCredential -Force");
+        if (profile.SplitTunnelOnly)
+        {
+            addCmd.Append(" -SplitTunneling");
+        }
+
+        if (profile.Protocol == VpnProtocolType.L2tpIpsec && !string.IsNullOrWhiteSpace(psk))
+        {
+            addCmd.Append($" -L2tpPsk {EscapePowerShellSingleQuoted(psk)}");
+        }
+
+        if (policy.DnsServers.Count > 0 && policy.DomainSuffixes.Count > 0)
+        {
+            addCmd.Append($" -DnsSuffix {EscapePowerShellSingleQuoted(policy.DomainSuffixes[0])}");
+        }
+
+        sb.AppendLine(addCmd.ToString());
+
+        if (profile.SplitTunnelOnly)
+        {
+            foreach (var cidr in policy.IpCidrsV4.Concat(policy.IpCidrsV6))
+            {
+                sb.AppendLine($"Add-VpnConnectionRoute -ConnectionName $name -DestinationPrefix {EscapePowerShellSingleQuoted(cidr)} -PassThru | Out-Null");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    public static List<string> BuildOpenConnectArguments(
+        VpnProfile profile,
+        VpnRoutingPolicy policy,
+        string? splitScriptPath = null)
+    {
+        var args = new List<string>();
+        var protocolFlag = profile.Protocol == VpnProtocolType.ArraySsl
+            ? "array"
+            : string.IsNullOrWhiteSpace(profile.OpenConnectProtocol)
+                ? "anyconnect"
+                : profile.OpenConnectProtocol.Trim().ToLowerInvariant();
+
+        args.Add($"--protocol={protocolFlag}");
+
+        if (!string.IsNullOrWhiteSpace(profile.Username))
+        {
+            args.Add($"--user={profile.Username.Trim()}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(profile.RealmOrGroup))
+        {
+            args.Add($"--authgroup={profile.RealmOrGroup.Trim()}");
+        }
+
+        args.Add("--passwd-on-stdin");
+        args.Add("--non-inter");
+
+        if (profile.SkipCertVerify)
+        {
+            args.Add("--no-cert-check");
+        }
+
+        if (profile.SplitTunnelOnly && !string.IsNullOrWhiteSpace(splitScriptPath))
+        {
+            args.Add($"--script={splitScriptPath}");
+        }
+
+        var endpoint = BuildSslEndpoint(profile, policy);
+        args.Add(endpoint);
+        return args;
+    }
+
+    /// <summary>
+    /// Builds a Windows wrapper script for OpenConnect vpnc-script that strips 0.0.0.0/0 default route
+    /// hijacking and restricts split-include routes to configured intranet CIDRs so the proxy stays functional.
+    /// </summary>
+    public static string BuildOpenConnectSplitWrapperCmd(VpnRoutingPolicy policy, string? baseVpncScriptPath)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("@echo off");
+        sb.AppendLine("setlocal enabledelayedexpansion");
+        sb.AppendLine("REM Proxy Starter split-tunnel wrapper: prevents SSL VPN from hijacking default gateway (0.0.0.0/0).");
+
+        var cidrs = policy.IpCidrsV4;
+        if (cidrs.Count > 0)
+        {
+            sb.AppendLine($"set CISCO_SPLIT_INC={cidrs.Count}");
+            for (var i = 0; i < cidrs.Count; i++)
+            {
+                if (TrySplitIpv4Cidr(cidrs[i], out var network, out var netmask, out var prefixLen))
+                {
+                    sb.AppendLine($"set CISCO_SPLIT_INC_{i}_ADDR={network}");
+                    sb.AppendLine($"set CISCO_SPLIT_INC_{i}_MASK={netmask}");
+                    sb.AppendLine($"set CISCO_SPLIT_INC_{i}_MASKLEN={prefixLen}");
+                }
+            }
+        }
+
+        // Prevent overwriting global system DNS when split-tunneling alongside Proxy-Starter.
+        sb.AppendLine("set INTERNAL_IP4_DNS=");
+
+        if (!string.IsNullOrWhiteSpace(baseVpncScriptPath))
+        {
+            sb.AppendLine($"cscript //nologo \"{baseVpncScriptPath}\"");
+        }
+
+        sb.AppendLine("exit /b %ERRORLEVEL%");
+        return sb.ToString();
+    }
+
+    public static List<string> BuildOpenVpnArguments(VpnProfile profile, VpnRoutingPolicy policy, string? authUserPassFile = null)
+    {
+        var args = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(profile.ConfigFilePath))
+        {
+            args.Add("--config");
+            args.Add(profile.ConfigFilePath.Trim());
+        }
+
+        if (!string.IsNullOrWhiteSpace(authUserPassFile))
+        {
+            args.Add("--auth-user-pass");
+            args.Add(authUserPassFile);
+        }
+
+        if (profile.SplitTunnelOnly)
+        {
+            // Ignore server's push "redirect-gateway def1" so OpenVPN never hijacks proxy traffic.
+            args.Add("--route-nopull");
+
+            foreach (var cidr in policy.IpCidrsV4)
+            {
+                if (TrySplitIpv4Cidr(cidr, out var network, out var netmask, out _))
+                {
+                    args.Add("--route");
+                    args.Add(network);
+                    args.Add(netmask);
+                }
+            }
+
+            foreach (var cidr6 in policy.IpCidrsV6)
+            {
+                args.Add("--route-ipv6");
+                args.Add(cidr6);
+            }
+        }
+
+        return args;
+    }
+
+    /// <summary>
+    /// Imports a standard WireGuard .conf file into a split-tunnel <see cref="VpnProfile"/>.
+    /// </summary>
+    public static VpnProfile ParseWireGuardConfig(string content, string fallbackName = "WireGuard VPN")
+    {
+        var profile = new VpnProfile
+        {
+            Name = string.IsNullOrWhiteSpace(fallbackName) ? "WireGuard VPN" : fallbackName.Trim(),
+            Protocol = VpnProtocolType.WireGuard,
+            Port = 51820,
+            SplitTunnelOnly = true,
+            RouteCidrs = VpnProfile.DefaultIntranetCidrs
+        };
+
+        var section = string.Empty;
+        var allowedIps = new List<string>();
+
+        foreach (var rawLine in content.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrWhiteSpace(line) || line.StartsWith('#') || line.StartsWith(';'))
+            {
+                continue;
+            }
+
+            if (line.StartsWith('[') && line.EndsWith(']'))
+            {
+                section = line[1..^1].Trim().ToLowerInvariant();
+                continue;
+            }
+
+            var eqIndex = line.IndexOf('=');
+            if (eqIndex <= 0)
+            {
+                continue;
+            }
+
+            var key = line[..eqIndex].Trim().ToLowerInvariant();
+            var value = line[(eqIndex + 1)..].Trim();
+
+            if (section == "interface")
+            {
+                switch (key)
+                {
+                    case "privatekey":
+                        profile.SetWireGuardPrivateKey(value);
+                        break;
+                    case "address":
+                        profile.WireGuardLocalAddress = value;
+                        break;
+                    case "dns":
+                        profile.DnsServers = string.Join("\n", SplitTokens(value));
+                        break;
+                    case "mtu" when int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mtu):
+                        profile.WireGuardMtu = mtu;
+                        break;
+                }
+            }
+            else if (section == "peer")
+            {
+                switch (key)
+                {
+                    case "publickey":
+                        profile.WireGuardPeerPublicKey = value;
+                        break;
+                    case "presharedkey":
+                        profile.SetWireGuardPsk(value);
+                        break;
+                    case "endpoint":
+                        ParseHostPort(value, out var host, out var port);
+                        profile.Server = host;
+                        if (port > 0)
+                        {
+                            profile.Port = port;
+                        }
+                        break;
+                    case "allowedips":
+                        allowedIps.AddRange(SplitTokens(value));
+                        break;
+                }
+            }
+        }
+
+        // Filter out catch-all 0.0.0.0/0 and ::/0 when importing so split-tunneling protects the proxy by default!
+        var specificSubnets = allowedIps
+            .Where(ip => !string.Equals(ip, "0.0.0.0/0", StringComparison.OrdinalIgnoreCase)
+                         && !string.Equals(ip, "::/0", StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (specificSubnets.Count > 0)
+        {
+            profile.RouteCidrs = string.Join("\n", specificSubnets);
+        }
+
+        return profile;
+    }
+
+    public static string ExtractGatewayHost(VpnProfile profile)
+    {
+        var server = profile.Server?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(server))
+        {
+            return string.Empty;
+        }
+
+        if (Uri.TryCreate(server, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
+        {
+            return uri.Host.Trim('[', ']');
+        }
+
+        if (Uri.TryCreate("https://" + server, UriKind.Absolute, out var guessed) && !string.IsNullOrWhiteSpace(guessed.Host))
+        {
+            return guessed.Host.Trim('[', ']');
+        }
+
+        return server.Trim('[', ']');
+    }
+
+    private static string BuildSslEndpoint(VpnProfile profile, VpnRoutingPolicy policy)
+    {
+        var raw = profile.Server.Trim();
+        if (raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            return raw;
+        }
+
+        var host = policy.GatewayHost;
+        if (host.Contains(':') && !host.StartsWith('['))
+        {
+            host = $"[{host}]";
+        }
+
+        return profile.Port is > 0 and not 443
+            ? $"https://{host}:{profile.Port}"
+            : $"https://{host}";
+    }
+
+    internal static bool TrySplitIpv4Cidr(string cidr, out string network, out string netmask, out int prefixLength)
+    {
+        network = string.Empty;
+        netmask = string.Empty;
+        prefixLength = 0;
+
+        var parts = cidr.Split('/', 2);
+        if (parts.Length != 2
+            || !IPAddress.TryParse(parts[0], out var ip)
+            || ip.AddressFamily != AddressFamily.InterNetwork
+            || !int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var prefix)
+            || prefix is < 0 or > 32)
+        {
+            return false;
+        }
+
+        var maskValue = prefix == 0 ? 0u : uint.MaxValue << (32 - prefix);
+        var maskBytes = new[]
+        {
+            (byte)((maskValue >> 24) & 0xFF),
+            (byte)((maskValue >> 16) & 0xFF),
+            (byte)((maskValue >> 8) & 0xFF),
+            (byte)(maskValue & 0xFF)
+        };
+
+        var ipBytes = ip.GetAddressBytes();
+        var networkBytes = new byte[4];
+        for (var i = 0; i < 4; i++)
+        {
+            networkBytes[i] = (byte)(ipBytes[i] & maskBytes[i]);
+        }
+
+        network = new IPAddress(networkBytes).ToString();
+        netmask = new IPAddress(maskBytes).ToString();
+        prefixLength = prefix;
+        return true;
+    }
+
+    internal static string ConvertIpv4CidrToWinInetWildcard(string cidr)
+    {
+        if (!TrySplitIpv4Cidr(cidr, out var network, out _, out var prefix))
+        {
+            return string.Empty;
+        }
+
+        var octets = network.Split('.');
+        if (octets.Length != 4)
+        {
+            return string.Empty;
+        }
+
+        return prefix switch
+        {
+            32 => network,
+            >= 24 => $"{octets[0]}.{octets[1]}.{octets[2]}.*",
+            >= 16 => $"{octets[0]}.{octets[1]}.*",
+            >= 8 => $"{octets[0]}.*",
+            _ => string.Empty
+        };
+    }
+
+    private static (string? Ipv4, string? Ipv6) ParseWireGuardLocalIps(string? raw)
+    {
+        string? ipv4 = null;
+        string? ipv6 = null;
+        foreach (var token in SplitTokens(raw))
+        {
+            var ipPart = token.Split('/', 2)[0].Trim();
+            if (!IPAddress.TryParse(ipPart, out var address))
+            {
+                continue;
+            }
+
+            if (address.AddressFamily == AddressFamily.InterNetwork && ipv4 is null)
+            {
+                ipv4 = address.ToString();
+            }
+            else if (address.AddressFamily == AddressFamily.InterNetworkV6 && ipv6 is null)
+            {
+                ipv6 = address.ToString();
+            }
+        }
+
+        return (ipv4, ipv6);
+    }
+
+    private static int[]? ParseWireGuardReserved(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var parts = SplitTokens(raw);
+        if (parts.Count != 3)
+        {
+            return null;
+        }
+
+        var values = new int[3];
+        for (var i = 0; i < 3; i++)
+        {
+            if (!int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out var num) || num is < 0 or > 255)
+            {
+                return null;
+            }
+
+            values[i] = num;
+        }
+
+        return values;
+    }
+
+    private static string EnsureHostCidr(string value)
+    {
+        var trimmed = value.Trim();
+        if (trimmed.Contains('/'))
+        {
+            return TryNormalizeCidr(trimmed, out var normalized, out _) ? normalized : string.Empty;
+        }
+
+        if (IPAddress.TryParse(trimmed, out var ip))
+        {
+            return ip.AddressFamily == AddressFamily.InterNetworkV6 ? $"{ip}/128" : $"{ip}/32";
+        }
+
+        return string.Empty;
+    }
+
+    private static bool TryNormalizeCidr(string input, out string normalized, out bool isIpv6)
+    {
+        normalized = string.Empty;
+        isIpv6 = false;
+        var trimmed = input.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return false;
+        }
+
+        if (trimmed.Contains('/'))
+        {
+            var parts = trimmed.Split('/', 2);
+            if (IPAddress.TryParse(parts[0].Trim(), out var addr)
+                && int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var prefix))
+            {
+                isIpv6 = addr.AddressFamily == AddressFamily.InterNetworkV6;
+                var max = isIpv6 ? 128 : 32;
+                if (prefix >= 0 && prefix <= max)
+                {
+                    normalized = $"{addr}/{prefix}";
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (IPAddress.TryParse(trimmed, out var single))
+        {
+            isIpv6 = single.AddressFamily == AddressFamily.InterNetworkV6;
+            normalized = isIpv6 ? $"{single}/128" : $"{single}/32";
+            return true;
+        }
+
+        return false;
+    }
+
+    private static string NormalizeHost(string input)
+    {
+        var trimmed = input.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return string.Empty;
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.DnsSafeHost))
+        {
+            return uri.DnsSafeHost.Trim().Trim('.');
+        }
+
+        if (Uri.TryCreate("http://" + trimmed, UriKind.Absolute, out var guessed) && !string.IsNullOrWhiteSpace(guessed.DnsSafeHost))
+        {
+            return guessed.DnsSafeHost.Trim().Trim('.');
+        }
+
+        return trimmed.Trim('*', '.');
+    }
+
+    private static void ParseHostPort(string endpoint, out string host, out int port)
+    {
+        host = string.Empty;
+        port = 0;
+        var trimmed = endpoint.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return;
+        }
+
+        if (trimmed.StartsWith('['))
+        {
+            var endBracket = trimmed.IndexOf(']');
+            if (endBracket > 1)
+            {
+                host = trimmed[1..endBracket];
+                if (endBracket + 2 <= trimmed.Length && trimmed[endBracket + 1] == ':')
+                {
+                    int.TryParse(trimmed[(endBracket + 2)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out port);
+                }
+
+                return;
+            }
+        }
+
+        var lastColon = trimmed.LastIndexOf(':');
+        if (lastColon > 0 && trimmed.IndexOf(':') == lastColon)
+        {
+            host = trimmed[..lastColon].Trim();
+            int.TryParse(trimmed[(lastColon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out port);
+            return;
+        }
+
+        host = trimmed;
+    }
+
+    private static List<string> SplitTokens(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return new List<string>();
+        }
+
+        return raw.Split(new[] { '\r', '\n', ',', ';' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Trim())
+            .Where(line => !string.IsNullOrWhiteSpace(line) && !line.StartsWith('#'))
+            .ToList();
+    }
+
+    private static string EscapePowerShellSingleQuoted(string value)
+    {
+        return "'" + (value ?? string.Empty).Replace("'", "''", StringComparison.Ordinal) + "'";
+    }
+}

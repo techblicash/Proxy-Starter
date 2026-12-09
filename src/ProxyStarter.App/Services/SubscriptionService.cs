@@ -37,6 +37,9 @@ public sealed class SubscriptionService
         _cacheStore = cacheStore;
     }
 
+    private const long MaxDownloadBytes = 20 * 1024 * 1024;
+    private const long MaxDecompressedBytes = 32 * 1024 * 1024;
+
     public async Task<IReadOnlyList<SubscriptionProfile>> RefreshAllAsync(CancellationToken cancellationToken = default)
     {
         var profiles = _subscriptionStore.Load().ToList();
@@ -46,14 +49,25 @@ public sealed class SubscriptionService
             {
                 await RefreshProfileAsync(profile, cancellationToken);
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.Log(ex, $"SubscriptionService: RefreshAll {profile.Name}");
             }
         }
 
         RebuildCatalogFromCache(profiles);
         _subscriptionStore.Save(profiles);
         return profiles;
+    }
+
+    public SubscriptionParseResult ParsePreview(string content, string sourceName, string sourceId)
+    {
+        var normalized = (content ?? string.Empty).TrimStart('\uFEFF');
+        return _subscriptionParser.Parse(normalized, sourceName, sourceId);
     }
 
     public async Task<SubscriptionParseResult> RefreshProfileAsync(SubscriptionProfile profile, CancellationToken cancellationToken = default)
@@ -149,7 +163,7 @@ public sealed class SubscriptionService
         var nodes = new List<ProxyNode>();
         var outboundNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "DNS", "RE-MATCH", "block"
+            "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", "DNS", "RE-MATCH", "block", ConfigWriter.ProxyGroupName
         };
 
         foreach (var profile in profiles.Where(profile => profile.IsEnabled && !string.IsNullOrWhiteSpace(profile.Id)))
@@ -224,8 +238,15 @@ public sealed class SubscriptionService
     private (IReadOnlyList<ProxyNode> Nodes, IReadOnlyList<Dictionary<string, object>> Proxies)
         LoadProfileOutbounds(SubscriptionProfile profile)
     {
+        var cachedNodes = _cacheStore.LoadNodes(profile.Id);
+        var cachedProxies = _cacheStore.LoadProxies(profile.Id);
+        if (cachedNodes.Count > 0 && cachedProxies.Count > 0)
+        {
+            return (cachedNodes, cachedProxies);
+        }
+
         var raw = _cacheStore.LoadRaw(profile.Id);
-        if (!TryGetProxyProviderUrls(raw, out _))
+        if (!string.IsNullOrWhiteSpace(raw) && !TryGetProxyProviderUrls(raw, out _))
         {
             var parsed = _subscriptionParser.Parse(raw, profile.Name, profile.Id);
             if (parsed.Nodes.Count > 0)
@@ -235,7 +256,7 @@ public sealed class SubscriptionService
             }
         }
 
-        return (_cacheStore.LoadNodes(profile.Id), _cacheStore.LoadProxies(profile.Id));
+        return (cachedNodes, cachedProxies);
     }
 
     private static string UniqueName(HashSet<string> used, string name, string profileName)
@@ -271,8 +292,9 @@ public sealed class SubscriptionService
         try
         {
             client.DefaultRequestHeaders.UserAgent.Clear();
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("ClashforWindows/0.20.0");
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("ProxyStarter/0.1");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("clash.meta/1.19");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("mihomo/1.19");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("ProxyStarter/1.1");
         }
         catch
         {
@@ -282,17 +304,6 @@ public sealed class SubscriptionService
         {
             client.DefaultRequestHeaders.Accept.Clear();
             client.DefaultRequestHeaders.Accept.Add(AnyMediaType);
-        }
-        catch
-        {
-        }
-
-        try
-        {
-            client.DefaultRequestHeaders.AcceptEncoding.Clear();
-            client.DefaultRequestHeaders.AcceptEncoding.Add(new System.Net.Http.Headers.StringWithQualityHeaderValue("gzip"));
-            client.DefaultRequestHeaders.AcceptEncoding.Add(new System.Net.Http.Headers.StringWithQualityHeaderValue("deflate"));
-            client.DefaultRequestHeaders.AcceptEncoding.Add(new System.Net.Http.Headers.StringWithQualityHeaderValue("br"));
         }
         catch
         {
@@ -378,11 +389,69 @@ public sealed class SubscriptionService
         using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
 
-        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+        if (response.Content.Headers.ContentLength is long contentLength && contentLength > MaxDownloadBytes)
+        {
+            throw new InvalidOperationException($"Subscription response exceeds the {MaxDownloadBytes / (1024 * 1024)} MB size limit.");
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        var bytes = await ReadStreamBoundedAsync(stream, MaxDownloadBytes, cancellationToken);
         bytes = DecompressIfNeeded(bytes, response.Content.Headers.ContentEncoding);
 
         var encoding = GetEncodingOrUtf8(response.Content.Headers.ContentType?.CharSet);
         return encoding.GetString(bytes);
+    }
+
+    private static async Task<byte[]> ReadStreamBoundedAsync(Stream stream, long maxBytes, CancellationToken cancellationToken)
+    {
+        using var output = new MemoryStream();
+        var buffer = new byte[64 * 1024];
+        long total = 0;
+
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new InvalidOperationException($"Subscription content exceeds the {maxBytes / (1024 * 1024)} MB size limit.");
+            }
+
+            output.Write(buffer, 0, read);
+        }
+
+        return output.ToArray();
+    }
+
+    private static byte[] CopyBounded(Stream stream, long maxBytes)
+    {
+        using var output = new MemoryStream();
+        var buffer = new byte[64 * 1024];
+        long total = 0;
+
+        while (true)
+        {
+            var read = stream.Read(buffer, 0, buffer.Length);
+            if (read <= 0)
+            {
+                break;
+            }
+
+            total += read;
+            if (total > maxBytes)
+            {
+                throw new InvalidOperationException($"Decompressed subscription exceeds the {maxBytes / (1024 * 1024)} MB size limit.");
+            }
+
+            output.Write(buffer, 0, read);
+        }
+
+        return output.ToArray();
     }
 
     private static byte[] DecompressIfNeeded(byte[] bytes, ICollection<string> encodings)
@@ -427,9 +496,11 @@ public sealed class SubscriptionService
         {
             using var input = new MemoryStream(bytes);
             using var gzip = new GZipStream(input, CompressionMode.Decompress);
-            using var output = new MemoryStream();
-            gzip.CopyTo(output);
-            return output.ToArray();
+            return CopyBounded(gzip, MaxDecompressedBytes);
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
         }
         catch
         {
@@ -443,9 +514,11 @@ public sealed class SubscriptionService
         {
             using var input = new MemoryStream(bytes);
             using var deflate = new DeflateStream(input, CompressionMode.Decompress);
-            using var output = new MemoryStream();
-            deflate.CopyTo(output);
-            return output.ToArray();
+            return CopyBounded(deflate, MaxDecompressedBytes);
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
         }
         catch
         {
@@ -459,9 +532,11 @@ public sealed class SubscriptionService
         {
             using var input = new MemoryStream(bytes);
             using var brotli = new BrotliStream(input, CompressionMode.Decompress);
-            using var output = new MemoryStream();
-            brotli.CopyTo(output);
-            return output.ToArray();
+            return CopyBounded(brotli, MaxDecompressedBytes);
+        }
+        catch (InvalidOperationException)
+        {
+            throw;
         }
         catch
         {

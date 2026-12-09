@@ -68,26 +68,29 @@ internal static class AtomicFile
         return ReadTextCandidates(path, encoding).FirstOrDefault() ?? string.Empty;
     }
 
-    public static IReadOnlyList<string> ReadTextCandidates(string path, Encoding? encoding = null)
+    public static IEnumerable<string> ReadTextCandidates(string path, Encoding? encoding = null)
     {
-        var result = new List<string>(capacity: 2);
         var textEncoding = encoding ?? Encoding.UTF8;
 
         foreach (var candidate in new[] { path, GetBackupPath(path) }.Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            string? content = null;
             try
             {
                 if (File.Exists(candidate))
                 {
-                    result.Add(File.ReadAllText(candidate, textEncoding));
+                    content = File.ReadAllText(candidate, textEncoding);
                 }
             }
             catch
             {
             }
-        }
 
-        return result;
+            if (content is not null)
+            {
+                yield return content;
+            }
+        }
     }
 
     public static string GetBackupPath(string path)

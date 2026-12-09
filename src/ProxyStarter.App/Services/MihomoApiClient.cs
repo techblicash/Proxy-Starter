@@ -23,11 +23,27 @@ public sealed class MihomoApiClient
         _settingsStore = settingsStore;
     }
 
-    public async Task<int> TestDelayAsync(string proxyName, int timeoutMs = 5000, CancellationToken cancellationToken = default)
+    public Task<int> TestDelayAsync(string proxyName, int timeoutMs = 5000, CancellationToken cancellationToken = default)
+    {
+        return TestDelayAsync(
+            new Uri($"http://127.0.0.1:{_settingsStore.Settings.ApiPort}/"),
+            _settingsStore.Settings.ApiSecret,
+            proxyName,
+            timeoutMs,
+            cancellationToken);
+    }
+
+    internal async Task<int> TestDelayAsync(
+        Uri baseAddress,
+        string? secret,
+        string proxyName,
+        int timeoutMs = 5000,
+        CancellationToken cancellationToken = default)
     {
         try
         {
-            using var client = CreateClient();
+            using var client = CreateClient(baseAddress, secret);
+            client.Timeout = TimeSpan.FromMilliseconds(Math.Max(2000, timeoutMs + 2500));
             var url = $"proxies/{Uri.EscapeDataString(proxyName)}/delay?timeout={timeoutMs}&url=https://www.gstatic.com/generate_204";
             using var response = await client.GetAsync(url, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -54,6 +70,83 @@ public sealed class MihomoApiClient
         }
     }
 
+    internal async Task<bool> SelectProxyAsync(string groupName, string proxyName, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(groupName) || string.IsNullOrWhiteSpace(proxyName))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var client = CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(5);
+            var payload = JsonSerializer.Serialize(new { name = proxyName });
+            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+            using var response = await client.PutAsync(
+                $"proxies/{Uri.EscapeDataString(groupName)}",
+                content,
+                cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsApiFailure(ex))
+        {
+            return false;
+        }
+    }
+
+    internal async Task<bool> PatchModeAsync(string mode, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(mode))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var client = CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(5);
+            var payload = JsonSerializer.Serialize(new { mode });
+            using var request = new HttpRequestMessage(HttpMethod.Patch, "configs")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            using var response = await client.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsApiFailure(ex))
+        {
+            return false;
+        }
+    }
+
+    internal async Task<bool> IsAliveAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            using var client = CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(3);
+            using var response = await client.GetAsync("version", cancellationToken).ConfigureAwait(false);
+            return response.IsSuccessStatusCode;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsApiFailure(ex))
+        {
+            return false;
+        }
+    }
+
     internal async Task ReloadConfigAsync(string configPath, CancellationToken cancellationToken)
     {
         using var client = CreateClient();
@@ -68,14 +161,26 @@ public sealed class MihomoApiClient
         }
     }
 
-    internal async Task WaitUntilReadyAsync(CancellationToken cancellationToken)
+    internal async Task WaitUntilReadyAsync(
+        CancellationToken cancellationToken,
+        Func<bool>? isProcessRunning = null,
+        Func<string>? getRecentOutput = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         using var client = CreateClient();
-        client.Timeout = Timeout.InfiniteTimeSpan;
+        client.Timeout = TimeSpan.FromSeconds(3);
         while (true)
         {
+            if (isProcessRunning is not null && !isProcessRunning())
+            {
+                var recent = getRecentOutput?.Invoke();
+                var details = string.IsNullOrWhiteSpace(recent)
+                    ? "The proxy core exited unexpectedly before becoming ready."
+                    : $"The proxy core exited unexpectedly before becoming ready.\n\n{recent}";
+                throw new InvalidOperationException(details);
+            }
+
             try
             {
                 using var response = await client.GetAsync("version", timeout.Token).ConfigureAwait(false);
@@ -83,8 +188,17 @@ public sealed class MihomoApiClient
                 {
                     return;
                 }
+
+                if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                {
+                    throw new InvalidOperationException(
+                        $"Core API authentication failed (HTTP {(int)response.StatusCode}). Please verify API Secret.");
+                }
             }
             catch (HttpRequestException)
+            {
+            }
+            catch (TaskCanceledException) when (!timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
             }
 
@@ -193,12 +307,26 @@ public sealed class MihomoApiClient
 
     private HttpClient CreateClient()
     {
+        return CreateClient(
+            new Uri($"http://127.0.0.1:{_settingsStore.Settings.ApiPort}/"),
+            _settingsStore.Settings.ApiSecret);
+    }
+
+    private HttpClient CreateClient(Uri baseAddress, string? secret)
+    {
         var client = _httpClientFactory.CreateClient("MihomoApi");
-        client.BaseAddress = new Uri($"http://127.0.0.1:{_settingsStore.Settings.ApiPort}/");
-        var secret = _settingsStore.Settings.ApiSecret;
-        if (!string.IsNullOrWhiteSpace(secret))
+        client.BaseAddress = baseAddress;
+        var trimmedSecret = secret?.Trim();
+        if (!string.IsNullOrWhiteSpace(trimmedSecret))
         {
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+            if (AuthenticationHeaderValue.TryParse($"Bearer {trimmedSecret}", out var header))
+            {
+                client.DefaultRequestHeaders.Authorization = header;
+            }
+            else
+            {
+                client.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", $"Bearer {trimmedSecret}");
+            }
         }
         return client;
     }

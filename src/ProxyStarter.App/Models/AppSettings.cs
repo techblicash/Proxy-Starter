@@ -10,7 +10,8 @@ public sealed class AppSettings
     public int SocksPort { get; set; } = 7892;
     public int ApiPort { get; set; } = 9090;
     public string ApiSecret { get; set; } = string.Empty;
-    public bool AllowLan { get; set; } = true;
+    public bool AllowLan { get; set; } = false;
+    public bool SystemProxyEnabled { get; set; } = true;
     public bool TunEnabled { get; set; } = false;
     public string Mode { get; set; } = "rule";
     public string LogLevel { get; set; } = "info";

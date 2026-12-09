@@ -17,6 +17,8 @@ public sealed class AppSettingsStore
 
     public AppSettings Settings { get; private set; }
 
+    public event EventHandler? SettingsChanged;
+
     public AppSettingsStore()
     {
         _settingsPath = Path.Combine(AppPaths.DataDirectory, "settings.json");
@@ -31,6 +33,8 @@ public sealed class AppSettingsStore
             var json = JsonSerializer.Serialize(Settings, Options);
             AtomicFile.WriteAllText(_settingsPath, json);
         }
+
+        SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void Reload()
@@ -39,6 +43,8 @@ public sealed class AppSettingsStore
         {
             Settings = LoadInternal();
         }
+
+        SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private AppSettings LoadInternal()
@@ -59,7 +65,26 @@ public sealed class AppSettingsStore
             }
         }
 
-        return new AppSettings();
+        var initial = Normalize(new AppSettings
+        {
+            ApiSecret = GenerateApiSecret()
+        });
+        try
+        {
+            var json = JsonSerializer.Serialize(initial, Options);
+            AtomicFile.WriteAllText(_settingsPath, json);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "AppSettingsStore: Persist initial settings");
+        }
+
+        return initial;
+    }
+
+    internal static string GenerateApiSecret()
+    {
+        return Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
     }
 
     private static AppSettings Normalize(AppSettings settings)

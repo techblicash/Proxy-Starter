@@ -37,14 +37,26 @@ public static class ElevationHelper
                 return false;
             }
 
-            var args = Environment.GetCommandLineArgs()
-                .Skip(1)
-                .Select(QuoteArgument);
+            var filteredArgs = new System.Collections.Generic.List<string>();
+            var rawArgs = Environment.GetCommandLineArgs().Skip(1).ToArray();
+            for (var i = 0; i < rawArgs.Length; i++)
+            {
+                if (string.Equals(rawArgs[i], Services.SingleInstanceService.WaitForPidArgument, StringComparison.OrdinalIgnoreCase))
+                {
+                    i++;
+                    continue;
+                }
+
+                filteredArgs.Add(QuoteArgument(rawArgs[i]));
+            }
+
+            filteredArgs.Add(Services.SingleInstanceService.WaitForPidArgument);
+            filteredArgs.Add(Environment.ProcessId.ToString());
 
             var startInfo = new ProcessStartInfo
             {
                 FileName = executablePath,
-                Arguments = string.Join(" ", args),
+                Arguments = string.Join(" ", filteredArgs),
                 WorkingDirectory = Path.GetDirectoryName(executablePath) ?? AppContext.BaseDirectory,
                 UseShellExecute = true,
                 Verb = "runas"

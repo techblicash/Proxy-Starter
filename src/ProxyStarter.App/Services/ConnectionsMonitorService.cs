@@ -8,6 +8,7 @@ namespace ProxyStarter.App.Services;
 public sealed class ConnectionsMonitorService : IDisposable
 {
     private readonly MihomoApiClient _apiClient;
+    private readonly CoreController _coreController;
     private readonly System.Threading.Timer _timer;
     private CancellationTokenSource? _cts;
     private volatile bool _isRunning;
@@ -15,9 +16,10 @@ public sealed class ConnectionsMonitorService : IDisposable
 
     public event EventHandler<MihomoConnectionSnapshot>? SnapshotUpdated;
 
-    public ConnectionsMonitorService(MihomoApiClient apiClient)
+    public ConnectionsMonitorService(MihomoApiClient apiClient, CoreController coreController)
     {
         _apiClient = apiClient;
+        _coreController = coreController;
         _timer = new System.Threading.Timer(OnTick);
     }
 
@@ -62,6 +64,12 @@ public sealed class ConnectionsMonitorService : IDisposable
         var token = _cts?.Token ?? CancellationToken.None;
         try
         {
+            if (!_coreController.IsRunning)
+            {
+                SnapshotUpdated?.Invoke(this, new MihomoConnectionSnapshot(0, 0, null, Array.Empty<MihomoConnection>()));
+                return;
+            }
+
             var snapshot = await _apiClient.GetConnectionsAsync(token).ConfigureAwait(false);
             if (snapshot is not null && !token.IsCancellationRequested && _isRunning)
             {

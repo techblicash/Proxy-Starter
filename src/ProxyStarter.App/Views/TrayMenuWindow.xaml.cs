@@ -44,6 +44,7 @@ public partial class TrayMenuWindow : FluentWindow
         Loaded += (_, _) =>
         {
             ApplicationThemeManager.Apply(this);
+            UpdateModeButtons();
             LoadNodes();
         };
 
@@ -84,6 +85,43 @@ public partial class TrayMenuWindow : FluentWindow
     private void OnRefreshNodesClicked(object sender, RoutedEventArgs e)
     {
         LoadNodes();
+    }
+
+    private async void OnModeClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.FrameworkElement element || element.Tag is not string mode)
+        {
+            return;
+        }
+
+        try
+        {
+            await _coreController.SetRoutingModeAsync(mode);
+            UpdateModeButtons();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "TrayMenuWindow: Set routing mode");
+            await _dialogService.ShowErrorAsync(DialogError.ModeUpdate, ex.Message);
+        }
+        finally
+        {
+            Close();
+        }
+    }
+
+    private void UpdateModeButtons()
+    {
+        var currentMode = _settingsStore.Settings.Mode;
+        ModeRuleButton.Appearance = string.Equals(currentMode, "rule", StringComparison.OrdinalIgnoreCase)
+            ? ControlAppearance.Primary
+            : ControlAppearance.Secondary;
+        ModeGlobalButton.Appearance = string.Equals(currentMode, "global", StringComparison.OrdinalIgnoreCase)
+            ? ControlAppearance.Primary
+            : ControlAppearance.Secondary;
+        ModeDirectButton.Appearance = string.Equals(currentMode, "direct", StringComparison.OrdinalIgnoreCase)
+            ? ControlAppearance.Primary
+            : ControlAppearance.Secondary;
     }
 
     private void LoadNodes()

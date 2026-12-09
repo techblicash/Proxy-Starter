@@ -51,10 +51,9 @@ public sealed class CoreController : IDisposable
 
             if (settings.TunEnabled && !ElevationHelper.IsRunningAsAdministrator())
             {
-                CrashLogger.Log(
-                    new InvalidOperationException("TUN mode requires administrator privileges."),
-                    "CoreController: StartAsync");
-                return;
+                var ex = new InvalidOperationException("TUN mode requires administrator privileges.");
+                CrashLogger.Log(ex, "CoreController: StartAsync");
+                throw ex;
             }
 
             var config = await Task.Run(() => adapter.EnsureConfig(settings), cancellationToken).ConfigureAwait(false);
@@ -85,18 +84,92 @@ public sealed class CoreController : IDisposable
         return IsRunning ? StopAsync(cancellationToken) : StartAsync(cancellationToken);
     }
 
-    public Task SelectNodeAsync(ProxyNode node, CancellationToken cancellationToken = default) =>
-        UpdateRoutingAsync(settings =>
+    public async Task SelectNodeAsync(ProxyNode node, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var settings = _settingsStore.Settings;
+            if (IsRunning && !string.IsNullOrWhiteSpace(node.Name))
+            {
+                var adapter = _coreAdapterFactory.Create(settings);
+                if (await TrySelectLiveNodeAsync(adapter, node.Name, cancellationToken).ConfigureAwait(false))
+                {
+                    settings.SelectedNodeSourceId = node.SourceId;
+                    settings.SelectedNodeName = RoutingDefaults.OriginalName(node);
+                    ActiveNodeName = node.Name;
+                    _settingsStore.Save();
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        await UpdateRoutingAsync(settings =>
         {
             settings.SelectedNodeSourceId = node.SourceId;
             settings.SelectedNodeName = RoutingDefaults.OriginalName(node);
-        }, requireSelectedNode: true, cancellationToken: cancellationToken);
+        }, requireSelectedNode: true, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
 
-    public Task SetRoutingModeAsync(string mode) =>
-        UpdateRoutingAsync(settings => settings.Mode = mode);
+    public async Task SetRoutingModeAsync(string mode, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var settings = _settingsStore.Settings;
+            var adapter = _coreAdapterFactory.Create(settings);
+            if (IsRunning && adapter.SupportsConfigReload)
+            {
+                if (await _apiClient.PatchModeAsync(mode, cancellationToken).ConfigureAwait(false))
+                {
+                    if (string.Equals(mode, "global", StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrWhiteSpace(ActiveNodeName))
+                    {
+                        await _apiClient.SelectProxyAsync("GLOBAL", ActiveNodeName, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    settings.Mode = mode;
+                    _settingsStore.Save();
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        await UpdateRoutingAsync(settings => settings.Mode = mode, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+    }
 
     public Task SetSubscriptionRulesAsync(string profileId) =>
         UpdateRoutingAsync(settings => settings.SubscriptionRulesProfileId = profileId);
+
+    public async Task ReloadIfRunningAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!IsRunning)
+            {
+                return;
+            }
+
+            var settings = _settingsStore.Settings;
+            var adapter = _coreAdapterFactory.Create(settings);
+            var config = await Task.Run(() => adapter.EnsureConfig(settings), cancellationToken).ConfigureAwait(false);
+            await ApplyPreparedAsync(adapter, settings, config, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
     private async Task UpdateRoutingAsync(
         Action<AppSettings> update, bool requireSelectedNode = false, CancellationToken cancellationToken = default)
@@ -169,6 +242,7 @@ public sealed class CoreController : IDisposable
         {
             await _apiClient.ReloadConfigAsync(config.Path, cancellationToken).ConfigureAwait(false);
             ActiveNodeName = config.NodeName;
+            await SyncSelectedNodeAsync(adapter, config.NodeName, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -187,13 +261,21 @@ public sealed class CoreController : IDisposable
         await _processService.StartAsync(options, cancellationToken).ConfigureAwait(false);
         if (!IsRunning)
         {
-            throw new InvalidOperationException("The proxy core did not start.");
+            var recent = _processService.GetRecentOutput();
+            var details = string.IsNullOrWhiteSpace(recent)
+                ? "The proxy core did not start."
+                : $"The proxy core did not start.\n\n{recent}";
+            throw new InvalidOperationException(details);
         }
 
         try
         {
-            await _apiClient.WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
+            await _apiClient.WaitUntilReadyAsync(
+                cancellationToken,
+                () => _processService.IsRunning,
+                _processService.GetRecentOutput).ConfigureAwait(false);
             ActiveNodeName = config.NodeName;
+            await SyncSelectedNodeAsync(adapter, config.NodeName, cancellationToken).ConfigureAwait(false);
             _systemProxyService.Apply(settings);
         }
         catch
@@ -201,6 +283,27 @@ public sealed class CoreController : IDisposable
             await _processService.StopAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
+    }
+
+    private async Task<bool> TrySelectLiveNodeAsync(IProxyCoreAdapter adapter, string nodeName, CancellationToken cancellationToken)
+    {
+        var selected = await _apiClient.SelectProxyAsync(ConfigWriter.ProxyGroupName, nodeName, cancellationToken).ConfigureAwait(false);
+        if (selected && adapter.SupportsConfigReload)
+        {
+            await _apiClient.SelectProxyAsync("GLOBAL", nodeName, cancellationToken).ConfigureAwait(false);
+        }
+
+        return selected;
+    }
+
+    private async Task SyncSelectedNodeAsync(IProxyCoreAdapter adapter, string? nodeName, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(nodeName))
+        {
+            return;
+        }
+
+        await TrySelectLiveNodeAsync(adapter, nodeName, cancellationToken).ConfigureAwait(false);
     }
 
     private void OnProcessRunningChanged(object? sender, bool isRunning)

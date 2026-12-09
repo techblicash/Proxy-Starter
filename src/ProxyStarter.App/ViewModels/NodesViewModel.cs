@@ -30,18 +30,28 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
     private string? _scopeId;
     private bool _scopeDisabled;
     private CancellationTokenSource? _loadCts;
+    private CancellationTokenSource? _batchTestCts;
 
     [ObservableProperty]
     private ProxyNode? _selectedNode;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasActiveTest))]
+    [NotifyCanExecuteChangedFor(nameof(CancelTestsCommand))]
     private bool _isTestingAll;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasActiveTest))]
+    [NotifyCanExecuteChangedFor(nameof(CancelTestsCommand))]
     private bool _isSpeedTestingAll;
 
     [ObservableProperty]
+    private bool _isSortedByLatency;
+
+    [ObservableProperty]
     private int _cardsPerRow = 2;
+
+    public bool HasActiveTest => IsTestingAll || IsSpeedTestingAll;
 
     public ObservableRangeCollection<ProxyNode> Nodes { get; } = new();
     public ObservableRangeCollection<NodeCardRow> NodeRows { get; } = new();
@@ -69,6 +79,13 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
             Interval = TimeSpan.FromSeconds(3)
         };
         _activeTimer.Tick += (_, _) => UpdateActiveNode();
+        _proxyCatalogStore.CatalogChanged += (_, _) =>
+        {
+            if (_isActive)
+            {
+                Application.Current?.Dispatcher.BeginInvoke(() => _ = LoadFromCatalogAsync(), DispatcherPriority.Background);
+            }
+        };
         // Timer runs only while the Nodes page is visible.
     }
 
@@ -80,6 +97,33 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
         }
 
         RefreshRowsFromCurrent();
+    }
+
+    partial void OnIsSortedByLatencyChanged(bool value)
+    {
+        ApplyCurrentSort();
+        RefreshRowsFromCurrent();
+    }
+
+    [RelayCommand]
+    private void ToggleSortByLatency()
+    {
+        IsSortedByLatency = !IsSortedByLatency;
+    }
+
+    private void ApplyCurrentSort()
+    {
+        if (!IsSortedByLatency)
+        {
+            _currentDisplayNodes = _allNodes;
+            return;
+        }
+
+        _currentDisplayNodes = _allNodes
+            .OrderBy(node => node.LatencyMs > 0 ? 0 : 1)
+            .ThenBy(node => node.LatencyMs > 0 ? node.LatencyMs : int.MaxValue)
+            .ThenBy(node => node.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     [RelayCommand]
@@ -226,13 +270,59 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
     [RelayCommand]
     private async Task TcpTestAllAsync()
     {
-        await TestAllAsync(node => _latencyTestService.TestTcpAsync(node.Address, node.Port));
+        await TestAllAsync((node, token) => _latencyTestService.TestTcpAsync(node.Address, node.Port, cancellationToken: token));
     }
 
     [RelayCommand]
     private async Task ConnectTestAllAsync()
     {
-        await TestAllAsync(node => _latencyTestService.TestProxyDelayAsync(node.Name));
+        var nodesToTest = _currentDisplayNodes
+            .Where(node => !string.IsNullOrWhiteSpace(node.Name)
+                           && !string.IsNullOrWhiteSpace(node.Address)
+                           && node.Port > 0)
+            .ToList();
+
+        if (IsTestingAll || nodesToTest.Count == 0)
+        {
+            return;
+        }
+
+        IsTestingAll = true;
+        _batchTestCts?.Cancel();
+        _batchTestCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _batchTestCts = cts;
+        var byName = nodesToTest.GroupBy(node => node.Name, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.Ordinal);
+        try
+        {
+            await _latencyTestService.TestProxyDelaysBatchAsync(
+                byName.Keys.ToList(),
+                (name, latency) =>
+                {
+                    if (byName.TryGetValue(name, out var matched))
+                    {
+                        foreach (var node in matched)
+                        {
+                            UpdateLatency(node, latency);
+                        }
+                    }
+                },
+                maxConcurrency: 8,
+                cancellationToken: cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            if (ReferenceEquals(_batchTestCts, cts))
+            {
+                _batchTestCts = null;
+            }
+            cts.Dispose();
+            IsTestingAll = false;
+        }
     }
 
     [RelayCommand]
@@ -250,19 +340,30 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
         }
 
         IsSpeedTestingAll = true;
-        var semaphore = new SemaphoreSlim(2);
+        _batchTestCts?.Cancel();
+        _batchTestCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _batchTestCts = cts;
+        using var semaphore = new SemaphoreSlim(2);
         try
         {
             var tasks = nodesToTest.Select(async node =>
             {
-                await semaphore.WaitAsync();
+                await semaphore.WaitAsync(cts.Token);
                 try
                 {
                     UpdateSpeed(node, "Testing...");
                     double speed;
                     try
                     {
-                        speed = await _latencyTestService.TestProxyDownloadSpeedMegabytesPerSecondAsync(node.Name);
+                        speed = await _latencyTestService.TestProxyDownloadSpeedMegabytesPerSecondAsync(
+                            node.Name,
+                            cancellationToken: cts.Token);
+                    }
+                    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                    {
+                        UpdateSpeed(node, string.Empty);
+                        throw;
                     }
                     catch
                     {
@@ -279,10 +380,24 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
 
             await Task.WhenAll(tasks);
         }
+        catch (OperationCanceledException)
+        {
+        }
         finally
         {
+            if (ReferenceEquals(_batchTestCts, cts))
+            {
+                _batchTestCts = null;
+            }
+            cts.Dispose();
             IsSpeedTestingAll = false;
         }
+    }
+
+    [RelayCommand(CanExecute = nameof(HasActiveTest))]
+    private void CancelTests()
+    {
+        _batchTestCts?.Cancel();
     }
 
     private async Task LoadFromCatalogAsync()
@@ -325,8 +440,8 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
             _allNodes = catalog.Nodes;
             _sourceNames = catalog.SourceNames;
             _scopeDisabled = catalog.Disabled;
-            _currentDisplayNodes = _allNodes;
-            Nodes.ReplaceRange(_allNodes);
+            ApplyCurrentSort();
+            Nodes.ReplaceRange(_currentDisplayNodes);
             UpdateActiveNode();
             RefreshRowsFromCurrent();
             SelectedNode = _allNodes.FirstOrDefault(node => node.IsActive) ?? _allNodes.FirstOrDefault();
@@ -457,7 +572,7 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
         _loadCts?.Cancel();
     }
 
-    private async Task TestAllAsync(Func<ProxyNode, Task<int>> test)
+    private async Task TestAllAsync(Func<ProxyNode, CancellationToken, Task<int>> test)
     {
         var nodesToTest = _currentDisplayNodes
             .Where(node => !string.IsNullOrWhiteSpace(node.Address) && node.Port > 0)
@@ -469,18 +584,26 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
         }
 
         IsTestingAll = true;
-        var semaphore = new SemaphoreSlim(4);
+        _batchTestCts?.Cancel();
+        _batchTestCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _batchTestCts = cts;
+        using var semaphore = new SemaphoreSlim(8);
         try
         {
             var tasks = nodesToTest.Select(async node =>
             {
-                await semaphore.WaitAsync();
+                await semaphore.WaitAsync(cts.Token);
                 try
                 {
                     int latency;
                     try
                     {
-                        latency = await test(node);
+                        latency = await test(node, cts.Token);
+                    }
+                    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                    {
+                        throw;
                     }
                     catch
                     {
@@ -497,8 +620,16 @@ public partial class NodesViewModel : ObservableObject, IPageLifecycleAware
 
             await Task.WhenAll(tasks);
         }
+        catch (OperationCanceledException)
+        {
+        }
         finally
         {
+            if (ReferenceEquals(_batchTestCts, cts))
+            {
+                _batchTestCts = null;
+            }
+            cts.Dispose();
             IsTestingAll = false;
         }
     }

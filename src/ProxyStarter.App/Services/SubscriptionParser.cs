@@ -156,8 +156,9 @@ public sealed class SubscriptionParser
                 Nodes = nodes
             };
         }
-        catch
+        catch (Exception ex)
         {
+            CrashLogger.Log(ex, "SubscriptionParser: ParseYaml");
             return new SubscriptionParseResult();
         }
     }
@@ -263,7 +264,7 @@ public sealed class SubscriptionParser
                 return false;
             }
 
-            userInfo = Uri.UnescapeDataString(userInfo);
+            userInfo = SafeUnescape(userInfo);
             var userParts = userInfo.Split(':', 2);
             if (userParts.Length != 2)
             {
@@ -318,7 +319,10 @@ public sealed class SubscriptionParser
             ["udp"] = true
         };
 
-        AddOptionalString(proxy, query, "plugin", "plugin");
+        if (query.TryGetValue("plugin", out var rawPlugin) && !string.IsNullOrWhiteSpace(rawPlugin))
+        {
+            ApplyShadowsocksSip002Plugin(proxy, rawPlugin);
+        }
 
         node = new ProxyNode
         {
@@ -329,6 +333,58 @@ public sealed class SubscriptionParser
         };
 
         return true;
+    }
+
+    private static void ApplyShadowsocksSip002Plugin(Dictionary<string, object> proxy, string rawPlugin)
+    {
+        var segments = rawPlugin.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (segments.Length == 0)
+        {
+            return;
+        }
+
+        var pluginName = segments[0];
+        var opts = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 1; i < segments.Length; i++)
+        {
+            var kv = segments[i].Split('=', 2);
+            var key = kv[0].Trim();
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                continue;
+            }
+
+            opts[key] = kv.Length == 1 ? true : kv[1].Trim();
+        }
+
+        if (pluginName.Equals("obfs-local", StringComparison.OrdinalIgnoreCase)
+            || pluginName.Equals("simple-obfs", StringComparison.OrdinalIgnoreCase))
+        {
+            proxy["plugin"] = "obfs";
+            var mapped = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            if (opts.TryGetValue("obfs", out var mode))
+            {
+                mapped["mode"] = mode;
+            }
+
+            if (opts.TryGetValue("obfs-host", out var host))
+            {
+                mapped["host"] = host;
+            }
+
+            if (mapped.Count > 0)
+            {
+                proxy["plugin-opts"] = mapped;
+            }
+
+            return;
+        }
+
+        proxy["plugin"] = pluginName;
+        if (opts.Count > 0)
+        {
+            proxy["plugin-opts"] = opts;
+        }
     }
 
     private static bool TryParseShadowsocksR(string line, string sourceName, int index, out Dictionary<string, object> proxy, out ProxyNode node)
@@ -345,7 +401,7 @@ public sealed class SubscriptionParser
 
         var parts = decoded.Split("/?", 2, StringSplitOptions.None);
         var mainParts = parts[0].Split(':');
-        if (mainParts.Length < 6 || !int.TryParse(mainParts[1], out var port))
+        if (mainParts.Length < 6 || !int.TryParse(mainParts[1], out var port) || !IsValidPortNumber(port))
         {
             return false;
         }
@@ -400,16 +456,23 @@ public sealed class SubscriptionParser
             return false;
         }
 
-        var name = NormalizeName(Uri.UnescapeDataString(uri.Fragment.TrimStart('#')), sourceName, index, uri.Host);
+        var host = uri.DnsSafeHost;
+        var port = uri.Port;
+        if (string.IsNullOrWhiteSpace(host) || !IsValidPortNumber(port))
+        {
+            return false;
+        }
+
+        var name = NormalizeName(SafeUnescape(uri.Fragment.TrimStart('#')), sourceName, index, host);
         var query = ParseQuery(uri.Query);
 
         proxy = new Dictionary<string, object>
         {
             ["name"] = name,
             ["type"] = "trojan",
-            ["server"] = uri.Host,
-            ["port"] = uri.Port,
-            ["password"] = Uri.UnescapeDataString(uri.UserInfo),
+            ["server"] = host,
+            ["port"] = port,
+            ["password"] = SafeUnescape(uri.UserInfo),
             ["udp"] = true,
             ["network"] = query.TryGetValue("type", out var network) ? network : "tcp",
             ["security"] = query.TryGetValue("security", out var security) ? security : "tls",
@@ -425,19 +488,22 @@ public sealed class SubscriptionParser
         {
             proxy["sni"] = peer;
         }
-        if (query.TryGetValue("allowInsecure", out var allow) && IsTrue(allow))
+
+        if (IsTrue(GetFirstQueryValue(query, "allowInsecure", "insecure")))
         {
             proxy["skip-cert-verify"] = true;
         }
 
+        AddOptionalString(proxy, query, "fp", "client-fingerprint");
+        AddAlpn(proxy, GetFirstQueryValue(query, "alpn"));
         AddTransportOptions(proxy, query);
 
         node = new ProxyNode
         {
             Name = name,
             Type = "trojan",
-            Address = uri.Host,
-            Port = uri.Port
+            Address = host,
+            Port = port
         };
 
         return true;
@@ -453,7 +519,15 @@ public sealed class SubscriptionParser
             return false;
         }
 
-        var name = NormalizeName(Uri.UnescapeDataString(uri.Fragment.TrimStart('#')), sourceName, index, uri.Host);
+        var host = uri.DnsSafeHost;
+        var port = uri.Port;
+        var uuid = SafeUnescape(uri.UserInfo);
+        if (string.IsNullOrWhiteSpace(host) || !IsValidPortNumber(port) || string.IsNullOrWhiteSpace(uuid))
+        {
+            return false;
+        }
+
+        var name = NormalizeName(SafeUnescape(uri.Fragment.TrimStart('#')), sourceName, index, host);
         var query = ParseQuery(uri.Query);
         var network = query.TryGetValue("type", out var type) ? type : "tcp";
         var security = query.TryGetValue("security", out var sec) ? sec : string.Empty;
@@ -462,9 +536,9 @@ public sealed class SubscriptionParser
         {
             ["name"] = name,
             ["type"] = "vless",
-            ["server"] = uri.Host,
-            ["port"] = uri.Port,
-            ["uuid"] = Uri.UnescapeDataString(uri.UserInfo),
+            ["server"] = host,
+            ["port"] = port,
+            ["uuid"] = uuid,
             ["udp"] = true,
             ["network"] = network,
             ["security"] = security
@@ -482,18 +556,25 @@ public sealed class SubscriptionParser
             proxy["servername"] = sni;
         }
 
+        if (IsTrue(GetFirstQueryValue(query, "allowInsecure", "insecure")))
+        {
+            proxy["skip-cert-verify"] = true;
+        }
+
         AddOptionalString(proxy, query, "flow", "flow");
         AddOptionalString(proxy, query, "fp", "client-fingerprint");
+        AddAlpn(proxy, GetFirstQueryValue(query, "alpn"));
 
-        if (string.Equals(security, "reality", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(security, "reality", StringComparison.OrdinalIgnoreCase)
+            || query.ContainsKey("pbk"))
         {
             var realityOptions = new Dictionary<string, object>();
-            if (query.TryGetValue("pbk", out var publicKey))
+            if (query.TryGetValue("pbk", out var publicKey) && !string.IsNullOrWhiteSpace(publicKey))
             {
                 realityOptions["public-key"] = publicKey;
             }
 
-            if (query.TryGetValue("sid", out var shortId))
+            if (query.TryGetValue("sid", out var shortId) && !string.IsNullOrWhiteSpace(shortId))
             {
                 realityOptions["short-id"] = shortId;
             }
@@ -501,6 +582,7 @@ public sealed class SubscriptionParser
             if (realityOptions.Count > 0)
             {
                 proxy["reality-opts"] = realityOptions;
+                proxy["tls"] = true;
             }
         }
 
@@ -510,8 +592,8 @@ public sealed class SubscriptionParser
         {
             Name = name,
             Type = "vless",
-            Address = uri.Host,
-            Port = uri.Port
+            Address = host,
+            Port = port
         };
 
         return true;
@@ -529,88 +611,147 @@ public sealed class SubscriptionParser
             return false;
         }
 
-        using var document = JsonDocument.Parse(decoded);
-        var root = document.RootElement;
-
-        var name = root.TryGetProperty("ps", out var psElement) ? psElement.GetString() : string.Empty;
-        var server = root.TryGetProperty("add", out var addElement) ? addElement.GetString() : string.Empty;
-        var portText = root.TryGetProperty("port", out var portElement)
-            ? portElement.ValueKind == JsonValueKind.Number ? portElement.GetInt32().ToString(CultureInfo.InvariantCulture) : portElement.GetString()
-            : string.Empty;
-        var uuid = root.TryGetProperty("id", out var idElement) ? idElement.GetString() : string.Empty;
-        var alterIdText = root.TryGetProperty("aid", out var aidElement)
-            ? aidElement.ValueKind == JsonValueKind.Number ? aidElement.GetInt32().ToString(CultureInfo.InvariantCulture) : aidElement.GetString()
-            : "0";
-        var network = root.TryGetProperty("net", out var netElement) ? netElement.GetString() : "tcp";
-        var tls = root.TryGetProperty("tls", out var tlsElement) ? tlsElement.GetString() : string.Empty;
-        var host = root.TryGetProperty("host", out var hostElement) ? hostElement.GetString() : string.Empty;
-        var path = root.TryGetProperty("path", out var pathElement) ? pathElement.GetString() : string.Empty;
-        var sni = root.TryGetProperty("sni", out var sniElement) ? sniElement.GetString() : string.Empty;
-        var security = root.TryGetProperty("scy", out var securityElement)
-            ? securityElement.GetString()
-            : root.TryGetProperty("security", out var legacySecurityElement)
-                ? legacySecurityElement.GetString()
-                : "auto";
-
-        if (!int.TryParse(portText, out var port) || string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(uuid))
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(decoded);
+        }
+        catch (JsonException)
         {
             return false;
         }
 
-        name = NormalizeName(name ?? string.Empty, sourceName, index, server ?? string.Empty);
-        proxy = new Dictionary<string, object>
+        using (document)
         {
-            ["name"] = name,
-            ["type"] = "vmess",
-            ["server"] = server ?? string.Empty,
-            ["port"] = port,
-            ["uuid"] = uuid ?? string.Empty,
-            ["alterId"] = int.TryParse(alterIdText, out var alterId) ? alterId : 0,
-            ["cipher"] = string.IsNullOrWhiteSpace(security) ? "auto" : security,
-            ["udp"] = true,
-            ["network"] = network ?? "tcp"
-        };
-
-        if (string.Equals(tls, "tls", StringComparison.OrdinalIgnoreCase))
-        {
-            proxy["tls"] = true;
-        }
-
-        if (!string.IsNullOrWhiteSpace(sni))
-        {
-            proxy["sni"] = sni;
-            proxy["servername"] = sni;
-        }
-
-        if (string.Equals(network, "ws", StringComparison.OrdinalIgnoreCase))
-        {
-            var wsOpts = new Dictionary<string, object>();
-            if (!string.IsNullOrWhiteSpace(path))
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
-                wsOpts["path"] = path;
+                return false;
             }
-            if (!string.IsNullOrWhiteSpace(host))
+
+            var name = root.TryGetProperty("ps", out var psElement) ? psElement.GetString() : string.Empty;
+            var server = root.TryGetProperty("add", out var addElement) ? addElement.GetString() : string.Empty;
+            var portText = root.TryGetProperty("port", out var portElement)
+                ? portElement.ValueKind == JsonValueKind.Number ? portElement.GetInt32().ToString(CultureInfo.InvariantCulture) : portElement.GetString()
+                : string.Empty;
+            var uuid = root.TryGetProperty("id", out var idElement) ? idElement.GetString() : string.Empty;
+            var alterIdText = root.TryGetProperty("aid", out var aidElement)
+                ? aidElement.ValueKind == JsonValueKind.Number ? aidElement.GetInt32().ToString(CultureInfo.InvariantCulture) : aidElement.GetString()
+                : "0";
+            var network = root.TryGetProperty("net", out var netElement) ? netElement.GetString() : "tcp";
+            var tls = root.TryGetProperty("tls", out var tlsElement) ? tlsElement.GetString() : string.Empty;
+            var host = root.TryGetProperty("host", out var hostElement) ? hostElement.GetString() : string.Empty;
+            var path = root.TryGetProperty("path", out var pathElement) ? pathElement.GetString() : string.Empty;
+            var sni = root.TryGetProperty("sni", out var sniElement) ? sniElement.GetString() : string.Empty;
+            var fp = root.TryGetProperty("fp", out var fpElement) ? fpElement.GetString() : string.Empty;
+            var alpn = root.TryGetProperty("alpn", out var alpnElement) ? alpnElement.GetString() : string.Empty;
+            var security = root.TryGetProperty("scy", out var securityElement)
+                ? securityElement.GetString()
+                : root.TryGetProperty("security", out var legacySecurityElement)
+                    ? legacySecurityElement.GetString()
+                    : "auto";
+
+            if (!int.TryParse(portText, out var port) || !IsValidPortNumber(port) || string.IsNullOrWhiteSpace(server) || string.IsNullOrWhiteSpace(uuid))
             {
-                wsOpts["headers"] = new Dictionary<string, object>
+                return false;
+            }
+
+            var normalizedNet = NormalizeNetwork(network ?? "tcp");
+            name = NormalizeName(name ?? string.Empty, sourceName, index, server);
+            proxy = new Dictionary<string, object>
+            {
+                ["name"] = name,
+                ["type"] = "vmess",
+                ["server"] = server,
+                ["port"] = port,
+                ["uuid"] = uuid,
+                ["alterId"] = int.TryParse(alterIdText, out var alterId) ? alterId : 0,
+                ["cipher"] = string.IsNullOrWhiteSpace(security) ? "auto" : security,
+                ["udp"] = true,
+                ["network"] = normalizedNet
+            };
+
+            var tlsEnabled = string.Equals(tls, "tls", StringComparison.OrdinalIgnoreCase);
+            if (tlsEnabled)
+            {
+                proxy["tls"] = true;
+            }
+
+            var effectiveSni = !string.IsNullOrWhiteSpace(sni) ? sni : (tlsEnabled ? host : string.Empty);
+            if (!string.IsNullOrWhiteSpace(effectiveSni))
+            {
+                proxy["sni"] = effectiveSni;
+                proxy["servername"] = effectiveSni;
+            }
+
+            if (!string.IsNullOrWhiteSpace(fp))
+            {
+                proxy["client-fingerprint"] = fp;
+            }
+
+            AddAlpn(proxy, alpn ?? string.Empty);
+
+            if (GetJsonBool(root, "skip-cert-verify", "allowInsecure", "insecure"))
+            {
+                proxy["skip-cert-verify"] = true;
+            }
+
+            if (string.Equals(normalizedNet, "ws", StringComparison.OrdinalIgnoreCase))
+            {
+                var wsOpts = new Dictionary<string, object>();
+                if (!string.IsNullOrWhiteSpace(path))
                 {
-                    ["Host"] = host
-                };
+                    wsOpts["path"] = path;
+                }
+                if (!string.IsNullOrWhiteSpace(host))
+                {
+                    wsOpts["headers"] = new Dictionary<string, object>
+                    {
+                        ["Host"] = host
+                    };
+                }
+                if (wsOpts.Count > 0)
+                {
+                    proxy["ws-opts"] = wsOpts;
+                }
             }
-            if (wsOpts.Count > 0)
+            else if (string.Equals(normalizedNet, "grpc", StringComparison.OrdinalIgnoreCase))
             {
-                proxy["ws-opts"] = wsOpts;
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    proxy["grpc-opts"] = new Dictionary<string, object>
+                    {
+                        ["grpc-service-name"] = path
+                    };
+                }
             }
+            else if (string.Equals(normalizedNet, "h2", StringComparison.OrdinalIgnoreCase))
+            {
+                var h2Opts = new Dictionary<string, object>();
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    h2Opts["path"] = path;
+                }
+                if (!string.IsNullOrWhiteSpace(host))
+                {
+                    h2Opts["host"] = host.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                }
+                if (h2Opts.Count > 0)
+                {
+                    proxy["h2-opts"] = h2Opts;
+                }
+            }
+
+            node = new ProxyNode
+            {
+                Name = name,
+                Type = "vmess",
+                Address = server,
+                Port = port
+            };
+
+            return true;
         }
-
-        node = new ProxyNode
-        {
-            Name = name,
-            Type = "vmess",
-            Address = server ?? string.Empty,
-            Port = port
-        };
-
-        return true;
     }
 
     private static bool TryParseHysteria2(string line, string sourceName, int index, out Dictionary<string, object> proxy, out ProxyNode node)

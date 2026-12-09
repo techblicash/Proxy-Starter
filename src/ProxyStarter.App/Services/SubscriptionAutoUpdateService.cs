@@ -14,15 +14,20 @@ public sealed class SubscriptionAutoUpdateService : IDisposable
 
     private readonly SubscriptionStore _subscriptionStore;
     private readonly SubscriptionService _subscriptionService;
+    private readonly CoreController _coreController;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _sync = new();
     private CancellationTokenSource? _cts;
     private Task? _runTask;
 
-    public SubscriptionAutoUpdateService(SubscriptionStore subscriptionStore, SubscriptionService subscriptionService)
+    public SubscriptionAutoUpdateService(
+        SubscriptionStore subscriptionStore,
+        SubscriptionService subscriptionService,
+        CoreController coreController)
     {
         _subscriptionStore = subscriptionStore;
         _subscriptionService = subscriptionService;
+        _coreController = coreController;
     }
 
     public void Start()
@@ -113,6 +118,19 @@ public sealed class SubscriptionAutoUpdateService : IDisposable
 
             _subscriptionService.RebuildCatalogFromCache(profiles);
             _subscriptionStore.Save(profiles);
+
+            try
+            {
+                await _coreController.ReloadIfRunningAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.Log(ex, "SubscriptionAutoUpdateService: Reload running core");
+            }
         }
         finally
         {

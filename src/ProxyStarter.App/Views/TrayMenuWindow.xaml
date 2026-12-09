@@ -81,6 +81,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
                 <ui:Button Grid.Row="0" Grid.Column="0"
@@ -102,7 +103,7 @@
                            Click="OnToggleCoreClicked" />
 
                 <ui:Button Grid.Row="1" Grid.Column="0"
-                           Margin="0,0,8,0"
+                           Margin="0,0,8,8"
                            HorizontalAlignment="Stretch"
                            CornerRadius="10"
                            Style="{StaticResource TrayActionButtonStyle}"
@@ -111,18 +112,39 @@
                            Click="OnRefreshNodesClicked" />
 
                 <ui:Button Grid.Row="1" Grid.Column="1"
-                           Margin="0,0,0,0"
+                           Margin="0,0,0,8"
                            HorizontalAlignment="Stretch"
                            CornerRadius="10"
                            Style="{StaticResource TrayActionButtonStyle}"
                            Content="{DynamicResource Text_Exit}"
                            Icon="{ui:SymbolIcon Dismiss24}"
                            Click="OnExitClicked" />
+
+                <UniformGrid Grid.Row="2" Grid.ColumnSpan="2" Rows="1" Columns="3" Margin="0,2,0,0">
+                    <ui:Button x:Name="ModeRuleButton"
+                               Content="Rule"
+                               Tag="rule"
+                               Margin="0,0,6,0"
+                               HorizontalAlignment="Stretch"
+                               Click="OnModeClicked" />
+                    <ui:Button x:Name="ModeGlobalButton"
+                               Content="Global"
+                               Tag="global"
+                               Margin="3,0,3,0"
+                               HorizontalAlignment="Stretch"
+                               Click="OnModeClicked" />
+                    <ui:Button x:Name="ModeDirectButton"
+                               Content="Direct"
+                               Tag="direct"
+                               Margin="6,0,0,0"
+                               HorizontalAlignment="Stretch"
+                               Click="OnModeClicked" />
+                </UniformGrid>
             </Grid>
 
             <Border Grid.Row="2"
                     Height="1"
-                    Margin="0,14,0,12"
+                    Margin="0,12,0,10"
                     Background="{DynamicResource DividerStrokeColorDefaultBrush}"
                     Opacity="0.8" />
 

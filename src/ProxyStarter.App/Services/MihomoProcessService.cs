@@ -1,16 +1,23 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using ProxyStarter.App.Helpers;
 using ProxyStarter.App.Models;
 
 namespace ProxyStarter.App.Services;
 
 public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
 {
+    private const int MaxRecentOutputLines = 40;
+
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _stateLock = new();
+    private readonly Queue<string> _recentOutput = new();
+    private readonly WindowsJobObject _jobObject = new();
     private Process? _process;
     private bool _isStopping;
     private bool _disposed;
@@ -29,6 +36,14 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
     public event EventHandler<string>? LogReceived;
     public event EventHandler<bool>? RunningChanged;
 
+    public string GetRecentOutput()
+    {
+        lock (_stateLock)
+        {
+            return string.Join(Environment.NewLine, _recentOutput);
+        }
+    }
+
     public async Task StartAsync(MihomoLaunchOptions options, CancellationToken cancellationToken = default)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -45,11 +60,12 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
 
                 DisposeProcess(_process);
                 _process = null;
+                _recentOutput.Clear();
             }
 
             if (!File.Exists(options.CorePath))
             {
-                LogReceived?.Invoke(this, $"Core not found: {options.CorePath}");
+                EmitLog($"Core not found: {options.CorePath}");
                 RunningChanged?.Invoke(this, false);
                 return;
             }
@@ -62,6 +78,8 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
                 CreateNoWindow = true
             };
 
@@ -79,11 +97,13 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
             {
                 if (!process.Start())
                 {
-                    LogReceived?.Invoke(this, "Failed to start core process.");
+                    EmitLog("Failed to start core process.");
                     RunningChanged?.Invoke(this, false);
                     DisposeProcess(process);
                     return;
                 }
+
+                _jobObject.TryAssignProcess(process);
 
                 lock (_stateLock)
                 {
@@ -121,7 +141,7 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
                 }
 
                 CrashLogger.Log(ex, "MihomoProcessService: Start");
-                LogReceived?.Invoke(this, $"Failed to start core process: {ex.Message}");
+                EmitLog($"Failed to start core process: {ex.Message}");
                 RunningChanged?.Invoke(this, false);
                 DisposeProcess(process);
             }
@@ -223,6 +243,7 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
         }
 
         DisposeProcess(process);
+        _jobObject.Dispose();
         _gate.Dispose();
     }
 
@@ -247,7 +268,7 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
 
         try
         {
-            LogReceived?.Invoke(this, $"Core process exited with code {process.ExitCode}.");
+            EmitLog($"Core process exited with code {process.ExitCode}.");
         }
         catch
         {
@@ -319,7 +340,26 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
             return;
         }
 
-        LogReceived?.Invoke(this, e.Data);
+        EmitLog(e.Data);
+    }
+
+    private void EmitLog(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return;
+        }
+
+        lock (_stateLock)
+        {
+            _recentOutput.Enqueue(line);
+            while (_recentOutput.Count > MaxRecentOutputLines)
+            {
+                _recentOutput.Dequeue();
+            }
+        }
+
+        LogReceived?.Invoke(this, line);
     }
 
     private static string BuildArguments(MihomoLaunchOptions options)
