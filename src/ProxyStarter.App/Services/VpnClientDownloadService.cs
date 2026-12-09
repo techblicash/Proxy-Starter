@@ -7,11 +7,11 @@ using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using ProxyStarter.App.Helpers;
 using ProxyStarter.App.Models;
 
 namespace ProxyStarter.App.Services;
@@ -24,21 +24,26 @@ public sealed record VpnClientEnsureResult(
 /// <summary>
 /// Automatically discovers locally installed OpenConnect / OpenVPN Windows clients,
 /// and if none is found, downloads and configures the official Windows client core
-/// under <c>%LocalAppData%\ProxyStarter\runtime\vpn\</c>.
+/// under <c>%LocalAppData%\ProxyStarter\runtime\vpn\</c> (or standard install directory).
 /// </summary>
 public sealed class VpnClientDownloadService
 {
-    private const string OpenConnectGitLabJobsUrl =
-        "https://gitlab.com/api/v4/projects/openconnect%2Fopenconnect/jobs?scope[]=success&per_page=100";
+    private const string OpenConnectProjectApi =
+        "https://gitlab.com/api/v4/projects/openconnect%2Fopenconnect";
 
-    private const string OpenConnectTagArtifactFallbackUrl64 =
-        "https://gitlab.com/openconnect/openconnect/-/jobs/artifacts/v9.12/download?job=MinGW64/GnuTLS";
+    private const string OpenConnectReleasesUrl =
+        OpenConnectProjectApi + "/releases?per_page=20";
 
-    private const string OpenConnectTagArtifactFallbackUrl32 =
-        "https://gitlab.com/openconnect/openconnect/-/jobs/artifacts/v9.12/download?job=MinGW32/GnuTLS";
+    private const string OpenConnectPersistJobName =
+        "persist-windows-builds-for-tagged-releases";
+
+    private const string OpenConnectFallbackTag = "v9.12";
 
     private const string VpncScriptWinUrl =
         "https://gitlab.com/openconnect/vpnc-scripts/-/raw/master/vpnc-script-win.js";
+
+    private const string OpenVpnGitHubReleasesUrl =
+        "https://api.github.com/repos/OpenVPN/openvpn/releases?per_page=20";
 
     private readonly IHttpClientFactory _httpClientFactory;
 
@@ -98,13 +103,13 @@ public sealed class VpnClientDownloadService
 
         if (VpnProtocols.UsesOpenConnect(protocol))
         {
-            onProgress?.Invoke("OpenConnect client not found locally. Downloading and configuring OpenConnect core...");
+            onProgress?.Invoke("OpenConnect client not found locally. Downloading and configuring official OpenConnect core...");
             return await DownloadAndConfigureOpenConnectAsync(onProgress, cancellationToken).ConfigureAwait(false);
         }
 
         if (protocol == VpnProtocolType.OpenVpn)
         {
-            onProgress?.Invoke("OpenVPN client not found locally. Downloading and configuring OpenVPN core...");
+            onProgress?.Invoke("OpenVPN client not found locally. Downloading and configuring official OpenVPN core...");
             return await DownloadAndConfigureOpenVpnAsync(onProgress, cancellationToken).ConfigureAwait(false);
         }
 
@@ -121,7 +126,7 @@ public sealed class VpnClientDownloadService
         var tempDir = Path.Combine(AppPaths.DataDirectory, "vpn-downloads", $"openconnect-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
 
-        Exception? primaryError = null;
+        var failures = new List<string>();
         try
         {
             var artifactUrls = await ResolveOpenConnectArtifactUrlsAsync(onProgress, cancellationToken).ConfigureAwait(false);
@@ -129,7 +134,7 @@ public sealed class VpnClientDownloadService
             {
                 try
                 {
-                    var archivePath = Path.Combine(tempDir, "openconnect-artifacts.zip");
+                    var archivePath = Path.Combine(tempDir, "openconnect-windows.zip");
                     TryDeleteFile(archivePath);
                     onProgress?.Invoke($"Downloading OpenConnect package from {artifactUrl} ...");
                     await DownloadFileWithFallbackAsync(artifactUrl, archivePath, cancellationToken).ConfigureAwait(false);
@@ -144,6 +149,12 @@ public sealed class VpnClientDownloadService
 
                     var installed = await InstallOpenConnectFromExtractedAsync(extractDir, targetDir, onProgress, cancellationToken)
                         .ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(installed))
+                    {
+                        // Re-scan standard install paths (e.g. C:\Program Files\OpenConnect) after installer runs.
+                        installed = FindExistingClient(VpnProtocolType.ArraySsl);
+                    }
+
                     if (!string.IsNullOrWhiteSpace(installed))
                     {
                         await EnsureVpncScriptBesideAsync(Path.GetDirectoryName(installed), onProgress, cancellationToken)
@@ -151,10 +162,12 @@ public sealed class VpnClientDownloadService
                         onProgress?.Invoke($"OpenConnect core ready: {installed}");
                         return new VpnClientEnsureResult(installed, WasDownloaded: true, Source: artifactUrl);
                     }
+
+                    failures.Add($"{artifactUrl}: openconnect.exe was not found after installation.");
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
-                    primaryError = ex;
+                    failures.Add($"{artifactUrl}: {ex.Message}");
                     CrashLogger.Log(ex, "VpnClientDownloadService: OpenConnect artifact attempt");
                     onProgress?.Invoke($"OpenConnect download source failed ({ex.Message}), trying next source...");
                 }
@@ -165,32 +178,10 @@ public sealed class VpnClientDownloadService
             TryDeleteDirectory(tempDir);
         }
 
-        // Fallback: try winget silent install on Windows
-        if (OperatingSystem.IsWindows())
-        {
-            onProgress?.Invoke("Trying Windows Package Manager (winget) to install OpenConnect...");
-            var installedViaWinget = await TryWingetInstallAsync(
-                new[] { "OpenConnect.OpenConnect", "OpenConnect.OpenConnect-GUI" },
-                onProgress,
-                cancellationToken).ConfigureAwait(false);
-
-            if (installedViaWinget)
-            {
-                var found = FindExistingClient(VpnProtocolType.ArraySsl);
-                if (!string.IsNullOrWhiteSpace(found))
-                {
-                    await EnsureVpncScriptBesideAsync(Path.GetDirectoryName(found), onProgress, cancellationToken)
-                        .ConfigureAwait(false);
-                    onProgress?.Invoke($"OpenConnect installed via winget: {found}");
-                    return new VpnClientEnsureResult(found, WasDownloaded: true, Source: "winget");
-                }
-            }
-        }
-
+        var detail = failures.Count > 0 ? string.Join("\n", failures) : "No download source succeeded.";
         throw new InvalidOperationException(
-            "Automatic OpenConnect download and configuration failed. " +
-            "You can install OpenConnect manually or specify openconnect.exe path in the VPN profile.",
-            primaryError);
+            $"Automatic OpenConnect download and configuration failed.\n{detail}\n" +
+            "You can install OpenConnect manually or specify openconnect.exe path in the VPN profile.");
     }
 
     private async Task<VpnClientEnsureResult> DownloadAndConfigureOpenVpnAsync(
@@ -203,10 +194,10 @@ public sealed class VpnClientDownloadService
         var tempDir = Path.Combine(AppPaths.DataDirectory, "vpn-downloads", $"openvpn-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
 
-        Exception? primaryError = null;
+        var failures = new List<string>();
         try
         {
-            var msiUrls = GetOpenVpnDownloadUrls(RuntimeInformation.OSArchitecture);
+            var msiUrls = await ResolveOpenVpnDownloadUrlsAsync(onProgress, cancellationToken).ConfigureAwait(false);
             foreach (var url in msiUrls)
             {
                 try
@@ -219,16 +210,19 @@ public sealed class VpnClientDownloadService
                     onProgress?.Invoke("Extracting OpenVPN core into managed runtime directory...");
                     await ExtractOpenVpnMsiAsync(msiPath, targetDir, cancellationToken).ConfigureAwait(false);
 
-                    var exe = SearchExecutableRecursively(targetDir, "openvpn.exe");
+                    var exe = SearchExecutableRecursively(targetDir, "openvpn.exe")
+                              ?? FindExistingClient(VpnProtocolType.OpenVpn);
                     if (!string.IsNullOrWhiteSpace(exe))
                     {
                         onProgress?.Invoke($"OpenVPN core ready: {exe}");
                         return new VpnClientEnsureResult(exe, WasDownloaded: true, Source: url);
                     }
+
+                    failures.Add($"{url}: openvpn.exe was not found after MSI extraction.");
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
-                    primaryError = ex;
+                    failures.Add($"{url}: {ex.Message}");
                     CrashLogger.Log(ex, "VpnClientDownloadService: OpenVPN MSI attempt");
                     onProgress?.Invoke($"OpenVPN download source failed ({ex.Message}), trying next source...");
                 }
@@ -258,38 +252,79 @@ public sealed class VpnClientDownloadService
             }
         }
 
+        var detail = failures.Count > 0 ? string.Join("\n", failures) : "No download source succeeded.";
         throw new InvalidOperationException(
-            "Automatic OpenVPN download and configuration failed. " +
-            "You can install OpenVPN manually or specify openvpn.exe path in the VPN profile.",
-            primaryError);
+            $"Automatic OpenVPN download and configuration failed.\n{detail}\n" +
+            "You can install OpenVPN manually or specify openvpn.exe path in the VPN profile.");
     }
 
     private async Task<List<string>> ResolveOpenConnectArtifactUrlsAsync(
         Action<string>? onProgress,
         CancellationToken cancellationToken)
     {
-        var urls = new List<string>();
-        var arch = RuntimeInformation.OSArchitecture;
-
+        var tags = new List<string>();
         try
         {
-            onProgress?.Invoke("Querying official OpenConnect GitLab CI Windows builds...");
-            var json = await DownloadStringWithFallbackAsync(OpenConnectGitLabJobsUrl, cancellationToken)
+            onProgress?.Invoke("Querying official OpenConnect GitLab releases...");
+            var json = await DownloadStringWithFallbackAsync(OpenConnectReleasesUrl, cancellationToken)
                 .ConfigureAwait(false);
-            var jobId = SelectOpenConnectGitLabJob(json, arch);
-            if (jobId.HasValue)
+            var latestTag = SelectLatestOpenConnectReleaseTag(json);
+            if (!string.IsNullOrWhiteSpace(latestTag))
             {
-                urls.Add($"https://gitlab.com/openconnect/openconnect/-/jobs/{jobId.Value}/artifacts/download");
+                tags.Add(latestTag);
             }
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            CrashLogger.Log(ex, "VpnClientDownloadService: Query OpenConnect GitLab jobs");
+            CrashLogger.Log(ex, "VpnClientDownloadService: Query OpenConnect GitLab releases");
         }
 
-        urls.Add(arch == Architecture.X86
-            ? OpenConnectTagArtifactFallbackUrl32
-            : OpenConnectTagArtifactFallbackUrl64);
+        if (!tags.Contains(OpenConnectFallbackTag, StringComparer.OrdinalIgnoreCase))
+        {
+            tags.Add(OpenConnectFallbackTag);
+        }
+
+        var urls = new List<string>();
+        foreach (var tag in tags)
+        {
+            urls.Add(BuildOpenConnectPersistedArtifactUrl(tag));
+        }
+
+        return urls.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private async Task<List<string>> ResolveOpenVpnDownloadUrlsAsync(
+        Action<string>? onProgress,
+        CancellationToken cancellationToken)
+    {
+        var arch = RuntimeInformation.OSArchitecture;
+        var urls = new List<string>(GetOpenVpnDownloadUrls(arch));
+
+        try
+        {
+            onProgress?.Invoke("Querying official OpenVPN GitHub releases...");
+            var json = await DownloadStringWithFallbackAsync(OpenVpnGitHubReleasesUrl, cancellationToken)
+                .ConfigureAwait(false);
+            var version = SelectLatestVersionTag(json);
+            if (!string.IsNullOrWhiteSpace(version))
+            {
+                var archSuffix = arch switch
+                {
+                    Architecture.Arm64 => "arm64",
+                    Architecture.X86 => "x86",
+                    _ => "amd64"
+                };
+                urls.Add($"https://swupdate.openvpn.org/community/releases/OpenVPN-{version}-I001-{archSuffix}.msi");
+                if (archSuffix != "amd64")
+                {
+                    urls.Add($"https://swupdate.openvpn.org/community/releases/OpenVPN-{version}-I001-amd64.msi");
+                }
+            }
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            CrashLogger.Log(ex, "VpnClientDownloadService: Query OpenVPN GitHub releases");
+        }
 
         return urls.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
@@ -309,26 +344,33 @@ public sealed class VpnClientDownloadService
             return SearchExecutableRecursively(targetDir, "openconnect.exe");
         }
 
-        // Case 2: Archive contains the official NSIS installer openconnect-installer*.exe.
-        var installer = Directory.EnumerateFiles(extractDir, "*openconnect*installer*.exe", SearchOption.AllDirectories)
-                            .FirstOrDefault()
-                        ?? Directory.EnumerateFiles(extractDir, "*.exe", SearchOption.AllDirectories)
-                            .FirstOrDefault();
+        // Case 2: Archive contains persisted NSIS installers (MinGW64-GnuTLS / MinGW64-OpenSSL / MinGW32-GnuTLS).
+        var installer = SelectOpenConnectInstallerExecutable(
+            Directory.EnumerateFiles(extractDir, "*.exe", SearchOption.AllDirectories).ToList(),
+            RuntimeInformation.OSArchitecture);
 
         if (string.IsNullOrWhiteSpace(installer) || !OperatingSystem.IsWindows())
         {
             return null;
         }
 
-        onProgress?.Invoke($"Configuring OpenConnect via silent installer ({Path.GetFileName(installer)})...");
+        onProgress?.Invoke($"Running official OpenConnect silent installer ({Path.GetFileName(installer)})...");
+        var isElevated = ElevationHelper.IsRunningAsAdministrator();
         var startInfo = new ProcessStartInfo
         {
             FileName = installer,
             Arguments = BuildNsisSilentArgs(targetDir),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = extractDir
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+            WorkingDirectory = Path.GetDirectoryName(installer) ?? extractDir
         };
+
+        if (!isElevated)
+        {
+            // Official OpenConnect NSIS installer manifest requests admin elevation.
+            // UseShellExecute + Verb="runas" triggers Windows UAC instead of throwing Win32 error 740.
+            startInfo.Verb = "runas";
+        }
 
         using var process = Process.Start(startInfo);
         if (process is null)
@@ -337,8 +379,13 @@ public sealed class VpnClientDownloadService
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(TimeSpan.FromMinutes(2));
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(3));
         await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException($"OpenConnect installer exited with code {process.ExitCode}.");
+        }
 
         return SearchExecutableRecursively(targetDir, "openconnect.exe");
     }
@@ -455,85 +502,133 @@ public sealed class VpnClientDownloadService
         return false;
     }
 
-    internal static long? SelectOpenConnectGitLabJob(string jobsJson, Architecture arch)
+    internal static string BuildOpenConnectPersistedArtifactUrl(string tagName)
     {
-        if (string.IsNullOrWhiteSpace(jobsJson))
+        var normalized = tagName.StartsWith('v') ? tagName : $"v{tagName}";
+        return $"{OpenConnectProjectApi}/jobs/artifacts/{Uri.EscapeDataString(normalized)}/download?job={OpenConnectPersistJobName}";
+    }
+
+    internal static string? SelectLatestOpenConnectReleaseTag(string releasesJson)
+    {
+        var version = SelectLatestVersionTag(releasesJson, skipUpcoming: true);
+        return string.IsNullOrWhiteSpace(version) ? null : $"v{version}";
+    }
+
+    internal static string? SelectLatestVersionTag(string releasesJson, bool skipUpcoming = false)
+    {
+        if (string.IsNullOrWhiteSpace(releasesJson))
         {
             return null;
         }
 
         try
         {
-            using var doc = JsonDocument.Parse(jobsJson);
+            using var doc = JsonDocument.Parse(releasesJson);
             if (doc.RootElement.ValueKind != JsonValueKind.Array)
             {
                 return null;
             }
 
-            var preferredPrefix = arch == Architecture.X86 ? "mingw32" : "mingw64";
-            long? bestJobId = null;
-            var bestScore = 0;
+            Version? bestVersion = null;
+            string? bestRaw = null;
 
-            foreach (var job in doc.RootElement.EnumerateArray())
+            foreach (var item in doc.RootElement.EnumerateArray())
             {
-                var name = job.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
-                if (string.IsNullOrWhiteSpace(name))
+                if (skipUpcoming
+                    && item.TryGetProperty("upcoming_release", out var upcoming)
+                    && upcoming.ValueKind == JsonValueKind.True)
                 {
                     continue;
                 }
 
-                if (!job.TryGetProperty("artifacts_file", out var artifactsEl)
-                    || artifactsEl.ValueKind != JsonValueKind.Object)
+                if (item.TryGetProperty("prerelease", out var prerelease) && prerelease.ValueKind == JsonValueKind.True)
                 {
                     continue;
                 }
 
-                if (!job.TryGetProperty("id", out var idEl) || !idEl.TryGetInt64(out var id))
+                if (item.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.True)
                 {
                     continue;
                 }
 
-                var lower = name.ToLowerInvariant();
-                var score = 0;
-                if (lower.Contains(preferredPrefix, StringComparison.Ordinal))
-                {
-                    score += 20;
-                }
-                else if (lower.Contains("mingw64", StringComparison.Ordinal))
-                {
-                    score += 10;
-                }
-                else if (lower.Contains("mingw32", StringComparison.Ordinal))
-                {
-                    score += 5;
-                }
-                else
+                var tag = item.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(tag))
                 {
                     continue;
                 }
 
-                if (lower.Contains("gnutls", StringComparison.Ordinal))
+                var trimmed = tag.Trim().TrimStart('v', 'V');
+                if (!Version.TryParse(trimmed, out var parsed))
                 {
-                    score += 5;
-                }
-                else if (lower.Contains("openssl", StringComparison.Ordinal))
-                {
-                    score += 3;
+                    continue;
                 }
 
-                if (score > bestScore)
+                if (bestVersion is null || parsed > bestVersion)
                 {
-                    bestScore = score;
-                    bestJobId = id;
+                    bestVersion = parsed;
+                    bestRaw = trimmed;
                 }
             }
 
-            return bestJobId;
+            return bestRaw;
         }
         catch
         {
             return null;
         }
+    }
+
+    internal static string? SelectOpenConnectInstallerExecutable(IReadOnlyList<string> exePaths, Architecture arch)
+    {
+        if (exePaths.Count == 0)
+        {
+            return null;
+        }
+
+        var preferredArch = arch == Architecture.X86 ? "mingw32" : "mingw64";
+        string? best = null;
+        var bestScore = -1;
+
+        foreach (var path in exePaths)
+        {
+            var name = Path.GetFileName(path).ToLowerInvariant();
+            var score = 1;
+            if (name.Contains("openconnect", StringComparison.Ordinal))
+            {
+                score += 10;
+            }
+
+            if (name.Contains("installer", StringComparison.Ordinal))
+            {
+                score += 10;
+            }
+
+            if (name.Contains(preferredArch, StringComparison.Ordinal))
+            {
+                score += 20;
+            }
+            else if (name.Contains("mingw64", StringComparison.Ordinal))
+            {
+                score += 10;
+            }
+
+            if (name.Contains("gnutls", StringComparison.Ordinal))
+            {
+                score += 5;
+            }
+            else if (name.Contains("openssl", StringComparison.Ordinal))
+            {
+                score += 3;
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = path;
+            }
+        }
+
+        return best;
     }
 
     internal static IReadOnlyList<string> GetOpenVpnDownloadUrls(Architecture arch)
@@ -662,6 +757,16 @@ public sealed class VpnClientDownloadService
     {
         try
         {
+            if (executableName.Equals("openvpn.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                using var ovpnKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\OpenVPN");
+                var exePath = ovpnKey?.GetValue("exe_path") as string;
+                if (!string.IsNullOrWhiteSpace(exePath) && File.Exists(exePath.Trim('"')))
+                {
+                    return exePath.Trim('"');
+                }
+            }
+
             var appPathSubKey = $@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{executableName}";
             foreach (var root in new[] { Registry.CurrentUser, Registry.LocalMachine })
             {

@@ -273,20 +273,30 @@ public sealed class VpnFeatureTests
     }
 
     [Fact]
-    public void VpnClientDownloadService_SelectsExpectedGitLabJobAndOpenVpnUrlsAndInstallArgs()
+    public void VpnClientDownloadService_SelectsExpectedReleaseTagInstallerAndOpenVpnUrls()
     {
-        const string jobsJson = """
+        const string releasesJson = """
             [
-              { "id": 1001, "name": "Ubuntu22/GnuTLS", "artifacts_file": { "filename": "artifacts.zip" } },
-              { "id": 1002, "name": "MinGW32/GnuTLS", "artifacts_file": { "filename": "artifacts.zip" } },
-              { "id": 1003, "name": "MinGW64/OpenSSL", "artifacts_file": { "filename": "artifacts.zip" } },
-              { "id": 1004, "name": "MinGW64/GnuTLS", "artifacts_file": { "filename": "artifacts.zip" } },
-              { "id": 1005, "name": "MinGW64/GnuTLS" }
+              { "tag_name": "v9.01", "upcoming_release": false },
+              { "tag_name": "v9.12", "upcoming_release": false },
+              { "tag_name": "v9.99", "upcoming_release": true }
             ]
             """;
 
-        Assert.Equal(1004L, VpnClientDownloadService.SelectOpenConnectGitLabJob(jobsJson, System.Runtime.InteropServices.Architecture.X64));
-        Assert.Equal(1002L, VpnClientDownloadService.SelectOpenConnectGitLabJob(jobsJson, System.Runtime.InteropServices.Architecture.X86));
+        var latestTag = VpnClientDownloadService.SelectLatestOpenConnectReleaseTag(releasesJson);
+        Assert.Equal("v9.12", latestTag);
+
+        var url = VpnClientDownloadService.BuildOpenConnectPersistedArtifactUrl(latestTag!);
+        Assert.Contains("/jobs/artifacts/v9.12/download?job=persist-windows-builds-for-tagged-releases", url);
+
+        var installers = new[]
+        {
+            @"C:\tmp\openconnect-installer-MinGW32-GnuTLS-v9.12.exe",
+            @"C:\tmp\openconnect-installer-MinGW64-OpenSSL-v9.12.exe",
+            @"C:\tmp\openconnect-installer-MinGW64-GnuTLS-v9.12.exe"
+        };
+        Assert.Equal(installers[2], VpnClientDownloadService.SelectOpenConnectInstallerExecutable(installers, System.Runtime.InteropServices.Architecture.X64));
+        Assert.Equal(installers[0], VpnClientDownloadService.SelectOpenConnectInstallerExecutable(installers, System.Runtime.InteropServices.Architecture.X86));
 
         var x64Urls = VpnClientDownloadService.GetOpenVpnDownloadUrls(System.Runtime.InteropServices.Architecture.X64);
         Assert.Single(x64Urls);
