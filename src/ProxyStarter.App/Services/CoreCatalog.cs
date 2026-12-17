@@ -40,9 +40,12 @@ public static class CoreCatalog
             return true;
         }
 
+        var trimmed = path.Trim();
         return Definitions.Any(definition =>
-            definition.RelativeExecutablePath.Equals(path.Trim(), StringComparison.OrdinalIgnoreCase)
-            || LegacyDefaultPathFor(definition.CoreType).Equals(path.Trim(), StringComparison.OrdinalIgnoreCase));
+            definition.RelativeExecutablePath.Equals(trimmed, StringComparison.OrdinalIgnoreCase)
+            || LegacyDefaultPathFor(definition.CoreType).Equals(trimmed, StringComparison.OrdinalIgnoreCase)
+            || ProxyCorePath.ResolveDownloadTarget(definition.RelativeExecutablePath).Equals(trimmed, StringComparison.OrdinalIgnoreCase)
+            || System.IO.Path.Combine(AppContext.BaseDirectory, definition.RelativeExecutablePath).Equals(trimmed, StringComparison.OrdinalIgnoreCase));
     }
 
     private static string LegacyDefaultPathFor(string coreType)

@@ -170,6 +170,7 @@ public sealed class MihomoApiClient
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         using var client = CreateClient();
         client.Timeout = TimeSpan.FromSeconds(3);
+        var attempt = 0;
         while (true)
         {
             if (isProcessRunning is not null && !isProcessRunning())
@@ -202,7 +203,8 @@ public sealed class MihomoApiClient
             {
             }
 
-            await Task.Delay(150, timeout.Token).ConfigureAwait(false);
+            attempt++;
+            await Task.Delay(attempt <= 10 ? 50 : 150, timeout.Token).ConfigureAwait(false);
         }
     }
 

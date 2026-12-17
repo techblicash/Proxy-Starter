@@ -235,7 +235,7 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
         var core = CoreCatalog.Get(value);
         if (CoreCatalog.IsDefaultPath(CorePath))
         {
-            CorePath = core.RelativeExecutablePath;
+            CorePath = ProxyCorePath.GetDefaultCorePath(value);
         }
 
         ConfigPath = core.DefaultConfigPath;
@@ -295,7 +295,7 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
             settings.Language = Language;
 
             _settingsStore.Save();
-            _autoStartService.Apply(AutoStart);
+            _autoStartService.Apply(AutoStart, runElevated: TunEnabled || ElevationHelper.IsRunningAsAdministrator());
             _themeService.ApplyTheme(Theme);
             _localizationService.ApplyLanguage(Language);
             _logService.TrimToRetention();
@@ -519,10 +519,12 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
                 installed.Add(await _coreDownloadService.DownloadAsync(core));
             }
 
-            var selectedCore = CoreCatalog.Get(CoreType);
-            if (CoreCatalog.IsDefaultPath(CorePath))
+            var defaultPath = ProxyCorePath.GetDefaultCorePath(CoreType);
+            if (CoreCatalog.IsDefaultPath(CorePath) || !File.Exists(ProxyCorePath.ResolveExecutable(CorePath)))
             {
-                CorePath = selectedCore.RelativeExecutablePath;
+                CorePath = defaultPath;
+                _settingsStore.Settings.CorePath = defaultPath;
+                _settingsStore.Save();
             }
 
             CoreDownloadStatus = BuildInstalledCoreStatus();
@@ -546,7 +548,7 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
     {
         var parts = CoreCatalog.All.Select(core =>
         {
-            var path = ProxyCorePath.ResolveExecutable(core.RelativeExecutablePath);
+            var path = ProxyCorePath.ResolveExecutable(ProxyCorePath.GetDefaultCorePath(core.CoreType));
             return $"{core.DisplayName}: {(File.Exists(path) ? "installed" : "missing")}";
         });
 

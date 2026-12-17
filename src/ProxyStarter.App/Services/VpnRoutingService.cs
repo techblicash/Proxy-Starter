@@ -677,8 +677,10 @@ public static class VpnRoutingService
             args.Add($"--authgroup={profile.RealmOrGroup.Trim()}");
         }
 
-        args.Add("--passwd-on-stdin");
-        args.Add("--non-inter");
+        if (!string.IsNullOrEmpty(profile.GetPassword()))
+        {
+            args.Add("--passwd-on-stdin");
+        }
 
         if (profile.SkipCertVerify)
         {
@@ -693,6 +695,183 @@ public static class VpnRoutingService
         var endpoint = BuildSslEndpoint(profile, policy);
         args.Add(endpoint);
         return args;
+    }
+
+    /// <summary>
+    /// Evaluates a non-newline-terminated interactive prompt emitted by OpenConnect (such as
+    /// <c>authgroup:</c>, <c>GROUP: [A|B]:</c>, <c>Username:</c>, <c>Password:</c>, <c>OTP:</c>,
+    /// or certificate confirmation) and decides the stdin response.
+    /// </summary>
+    public static OpenConnectPromptDecision EvaluateOpenConnectPrompt(
+        string promptText,
+        VpnProfile profile,
+        OpenConnectPromptState state)
+    {
+        if (string.IsNullOrWhiteSpace(promptText))
+        {
+            return new OpenConnectPromptDecision(OpenConnectPromptAction.None);
+        }
+
+        var trimmed = promptText.Trim();
+        var lower = trimmed.ToLowerInvariant();
+
+        if (lower.Contains("enter 'yes' to accept", StringComparison.Ordinal)
+            || lower.Contains("accept this certificate", StringComparison.Ordinal))
+        {
+            if (state.CertReplies >= 1)
+            {
+                return new OpenConnectPromptDecision(
+                    OpenConnectPromptAction.AbortMissingInput,
+                    DiagnosticMessage: "VPN server certificate was not accepted.");
+            }
+
+            state.CertReplies++;
+            return profile.SkipCertVerify
+                ? new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, "yes")
+                : new OpenConnectPromptDecision(
+                    OpenConnectPromptAction.Reply,
+                    "no",
+                    "VPN server uses an untrusted TLS certificate. Enable 'Skip TLS cert verification' in the VPN profile if you trust this server.");
+        }
+
+        if (!trimmed.EndsWith(':') && !trimmed.EndsWith('?'))
+        {
+            return new OpenConnectPromptDecision(OpenConnectPromptAction.None);
+        }
+
+        if (lower.Contains("authgroup", StringComparison.Ordinal)
+            || lower.Contains("virtual site", StringComparison.Ordinal)
+            || lower.StartsWith("group", StringComparison.Ordinal)
+            || lower.Contains("tunnel group", StringComparison.Ordinal)
+            || lower.Contains("login group", StringComparison.Ordinal)
+            || lower.StartsWith("realm", StringComparison.Ordinal)
+            || lower.StartsWith("domain", StringComparison.Ordinal)
+            || lower.StartsWith("method", StringComparison.Ordinal)
+            || lower.StartsWith("gateway", StringComparison.Ordinal))
+        {
+            if (state.AuthGroupReplies >= 2)
+            {
+                return new OpenConnectPromptDecision(
+                    OpenConnectPromptAction.AbortMissingInput,
+                    DiagnosticMessage: "VPN server repeatedly requested authgroup / virtual site. Please set 'Realm / Group' in the VPN profile.");
+            }
+
+            state.AuthGroupReplies++;
+            if (!string.IsNullOrWhiteSpace(profile.RealmOrGroup))
+            {
+                return new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, profile.RealmOrGroup.Trim());
+            }
+
+            var firstChoice = TryExtractFirstPromptChoice(trimmed);
+            return new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, firstChoice ?? string.Empty);
+        }
+
+        if (lower.Contains("otp", StringComparison.Ordinal)
+            || lower.Contains("passcode", StringComparison.Ordinal)
+            || lower.Contains("token", StringComparison.Ordinal)
+            || lower.Contains("sms", StringComparison.Ordinal)
+            || lower.Contains("challenge", StringComparison.Ordinal)
+            || lower.Contains("verification", StringComparison.Ordinal)
+            || lower.Contains("one-time", StringComparison.Ordinal)
+            || lower.Contains("2fa", StringComparison.Ordinal)
+            || lower.Contains("mfa", StringComparison.Ordinal)
+            || lower.Contains("totp", StringComparison.Ordinal)
+            || lower.Contains("second password", StringComparison.Ordinal)
+            || lower.Contains("secondary", StringComparison.Ordinal)
+            || lower.Contains("dynamic", StringComparison.Ordinal))
+        {
+            if (state.OtpReplies >= 1)
+            {
+                return new OpenConnectPromptDecision(
+                    OpenConnectPromptAction.AbortMissingInput,
+                    DiagnosticMessage: "VPN OTP / 2FA code was rejected by the server.");
+            }
+
+            var otp = profile.TransientOtpCode?.Trim();
+            if (string.IsNullOrWhiteSpace(otp))
+            {
+                return new OpenConnectPromptDecision(
+                    OpenConnectPromptAction.AbortMissingInput,
+                    DiagnosticMessage: "VPN server requires an OTP / 2FA passcode. Please enter the OTP code in the VPN profile before connecting.");
+            }
+
+            state.OtpReplies++;
+            return new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, otp);
+        }
+
+        if (lower.Contains("username", StringComparison.Ordinal)
+            || lower.Contains("user name", StringComparison.Ordinal)
+            || lower.Contains("user id", StringComparison.Ordinal)
+            || lower.Contains("account", StringComparison.Ordinal)
+            || lower.StartsWith("user:", StringComparison.Ordinal)
+            || lower.StartsWith("login:", StringComparison.Ordinal))
+        {
+            if (state.UsernameReplies >= 2)
+            {
+                return new OpenConnectPromptDecision(
+                    OpenConnectPromptAction.AbortMissingInput,
+                    DiagnosticMessage: "VPN server rejected the username.");
+            }
+
+            var username = profile.Username?.Trim();
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                return new OpenConnectPromptDecision(
+                    OpenConnectPromptAction.AbortMissingInput,
+                    DiagnosticMessage: "VPN server requires a username. Please fill in Username in the VPN profile.");
+            }
+
+            state.UsernameReplies++;
+            return new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, username);
+        }
+
+        if (lower.Contains("password", StringComparison.Ordinal)
+            || lower.Contains("passwd", StringComparison.Ordinal)
+            || lower.StartsWith("pin:", StringComparison.Ordinal))
+        {
+            var password = profile.GetPassword();
+            var otp = profile.TransientOtpCode?.Trim();
+
+            // If primary password was already consumed via --passwd-on-stdin, a subsequent Password prompt is often 2FA/OTP.
+            if (state.PasswordSentOnStdin && state.PasswordReplies == 0 && !string.IsNullOrWhiteSpace(otp) && state.OtpReplies == 0)
+            {
+                state.OtpReplies++;
+                return new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, otp);
+            }
+
+            if (state.PasswordReplies == 0 && !string.IsNullOrEmpty(password))
+            {
+                state.PasswordReplies++;
+                return new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, password);
+            }
+
+            if (state.PasswordReplies >= 1 && !string.IsNullOrWhiteSpace(otp) && state.OtpReplies == 0)
+            {
+                state.OtpReplies++;
+                return new OpenConnectPromptDecision(OpenConnectPromptAction.Reply, otp);
+            }
+
+            return new OpenConnectPromptDecision(
+                OpenConnectPromptAction.AbortMissingInput,
+                DiagnosticMessage: "VPN server rejected the password or requested an additional credential.");
+        }
+
+        return new OpenConnectPromptDecision(OpenConnectPromptAction.None);
+    }
+
+    private static string? TryExtractFirstPromptChoice(string promptText)
+    {
+        var openBracket = promptText.IndexOf('[');
+        var closeBracket = openBracket >= 0 ? promptText.IndexOf(']', openBracket + 1) : -1;
+        if (openBracket < 0 || closeBracket <= openBracket + 1)
+        {
+            return null;
+        }
+
+        var inside = promptText[(openBracket + 1)..closeBracket];
+        var separatorIndex = inside.IndexOfAny(new[] { '|', ',', '/' });
+        var first = (separatorIndex >= 0 ? inside[..separatorIndex] : inside).Trim();
+        return string.IsNullOrWhiteSpace(first) ? null : first;
     }
 
     /// <summary>
@@ -1155,3 +1334,26 @@ public static class VpnRoutingService
         return "'" + (value ?? string.Empty).Replace("'", "''", StringComparison.Ordinal) + "'";
     }
 }
+
+public sealed class OpenConnectPromptState
+{
+    public bool PasswordSentOnStdin { get; init; }
+    public int AuthGroupReplies { get; set; }
+    public int UsernameReplies { get; set; }
+    public int PasswordReplies { get; set; }
+    public int OtpReplies { get; set; }
+    public int CertReplies { get; set; }
+}
+
+public enum OpenConnectPromptAction
+{
+    None,
+    Reply,
+    AbortMissingInput
+}
+
+public readonly record struct OpenConnectPromptDecision(
+    OpenConnectPromptAction Action,
+    string Reply = "",
+    string? DiagnosticMessage = null);
+

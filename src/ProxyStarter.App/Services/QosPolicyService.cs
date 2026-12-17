@@ -32,6 +32,12 @@ public sealed class QosPolicyService
         var effectiveLimitKbps = GetEffectiveLimit(settings.DownloadLimitKbps, settings.UploadLimitKbps);
         var needsPolicy = effectiveLimitKbps > 0;
 
+        // Avoid spawning powershell.exe on every startup when no speed limit is configured.
+        if (!needsPolicy && silent)
+        {
+            return QosApplyResult.Ok("QoS unchanged.");
+        }
+
         if (!IsAdministrator())
         {
             if (!needsPolicy)

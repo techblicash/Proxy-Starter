@@ -19,6 +19,12 @@ internal static class ProxyCorePath
         }
     }
 
+    public static string GetDefaultCorePath(string coreType)
+    {
+        var definition = CoreCatalog.Get(coreType);
+        return ResolveDownloadTarget(definition.RelativeExecutablePath);
+    }
+
     public static string ResolveExecutable(string configuredPath)
     {
         if (string.IsNullOrWhiteSpace(configuredPath))
@@ -26,18 +32,46 @@ internal static class ProxyCorePath
             return string.Empty;
         }
 
-        if (Path.IsPathRooted(configuredPath))
+        var trimmed = configuredPath.Trim();
+        if (Path.IsPathRooted(trimmed))
         {
-            return configuredPath;
+            if (File.Exists(trimmed))
+            {
+                return trimmed;
+            }
+
+            // If a canonical default path does not exist yet, allow a bundled/portable copy under AppContext.BaseDirectory.
+            foreach (var def in CoreCatalog.All)
+            {
+                var canonical = ResolveDownloadTarget(def.RelativeExecutablePath);
+                if (canonical.Equals(trimmed, StringComparison.OrdinalIgnoreCase))
+                {
+                    var portableCandidate = Path.Combine(AppContext.BaseDirectory, def.RelativeExecutablePath);
+                    if (File.Exists(portableCandidate))
+                    {
+                        return portableCandidate;
+                    }
+
+                    break;
+                }
+            }
+
+            return trimmed;
         }
 
-        var userCandidate = Path.Combine(UserRuntimeDirectory, configuredPath);
+        var userCandidate = Path.Combine(UserRuntimeDirectory, trimmed);
         if (File.Exists(userCandidate))
         {
             return userCandidate;
         }
 
-        return Path.Combine(AppContext.BaseDirectory, configuredPath);
+        var baseCandidate = Path.Combine(AppContext.BaseDirectory, trimmed);
+        if (File.Exists(baseCandidate))
+        {
+            return baseCandidate;
+        }
+
+        return userCandidate;
     }
 
     public static string ResolveDownloadTarget(string relativeExecutablePath)

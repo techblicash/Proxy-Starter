@@ -153,12 +153,15 @@ public sealed class VpnFeatureTests
             SplitTunnelOnly = true,
             RouteCidrs = "10.0.0.0/8\n172.16.10.0/24"
         };
+        motionProProfile.SetPassword("secret-pass");
         var mpPolicy = VpnRoutingService.BuildPolicy(motionProProfile);
         var ocArgs = VpnRoutingService.BuildOpenConnectArguments(motionProProfile, mpPolicy, @"C:\temp\split.cmd");
 
         Assert.Contains("--protocol=array", ocArgs);
         Assert.Contains("--user=alice", ocArgs);
         Assert.Contains("--authgroup=StaffSite", ocArgs);
+        Assert.Contains("--passwd-on-stdin", ocArgs);
+        Assert.DoesNotContain("--non-inter", ocArgs);
         Assert.Contains("--no-cert-check", ocArgs);
         Assert.Contains(@"--script=C:\temp\split.cmd", ocArgs);
         Assert.Equal("https://vpn.company.com", ocArgs[^1]);
@@ -334,5 +337,104 @@ public sealed class VpnFeatureTests
                 System.IO.Directory.Delete(tempRoot, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public void EvaluateOpenConnectPrompt_HandlesAuthgroupDefaultChoicesOtpAndLoopProtection()
+    {
+        var profile = new VpnProfile
+        {
+            Name = "Array VPN",
+            Protocol = VpnProtocolType.ArraySsl,
+            Server = "vpn.example.com",
+            Username = "bob",
+            SkipCertVerify = true,
+            TransientOtpCode = "654321"
+        };
+        profile.SetPassword("hunter2");
+
+        var state = new OpenConnectPromptState { PasswordSentOnStdin = true };
+
+        // 1. Bare "authgroup:" with no RealmOrGroup -> empty string (accepts server default Virtual Site).
+        var agDefault = VpnRoutingService.EvaluateOpenConnectPrompt("authgroup:", profile, state);
+        Assert.Equal(OpenConnectPromptAction.Reply, agDefault.Action);
+        Assert.Equal(string.Empty, agDefault.Reply);
+
+        // 2. Bracketed choices -> picks first option when RealmOrGroup is empty.
+        var agChoices = VpnRoutingService.EvaluateOpenConnectPrompt("GROUP: [Staff|Guest]:", profile, state);
+        Assert.Equal(OpenConnectPromptAction.Reply, agChoices.Action);
+        Assert.Equal("Staff", agChoices.Reply);
+
+        // 3. Repeated authgroup prompt -> aborts instead of infinite loop.
+        var agLoop = VpnRoutingService.EvaluateOpenConnectPrompt("authgroup:", profile, state);
+        Assert.Equal(OpenConnectPromptAction.AbortMissingInput, agLoop.Action);
+
+        // 4. Configured RealmOrGroup wins over bracketed choices.
+        profile.RealmOrGroup = "CorpSite";
+        var state2 = new OpenConnectPromptState { PasswordSentOnStdin = true };
+        var agExplicit = VpnRoutingService.EvaluateOpenConnectPrompt("GROUP: [Staff|Guest]:", profile, state2);
+        Assert.Equal(OpenConnectPromptAction.Reply, agExplicit.Action);
+        Assert.Equal("CorpSite", agExplicit.Reply);
+
+        // 5. Username prompt -> returns Username.
+        var userDecision = VpnRoutingService.EvaluateOpenConnectPrompt("Username:", profile, state2);
+        Assert.Equal(OpenConnectPromptAction.Reply, userDecision.Action);
+        Assert.Equal("bob", userDecision.Reply);
+
+        // 6. When PasswordSentOnStdin=true and OTP is set, a Password prompt uses OTP.
+        var otpFromPassword = VpnRoutingService.EvaluateOpenConnectPrompt("Password:", profile, state2);
+        Assert.Equal(OpenConnectPromptAction.Reply, otpFromPassword.Action);
+        Assert.Equal("654321", otpFromPassword.Reply);
+
+        // 7. Certificate prompt with SkipCertVerify=true -> "yes".
+        var certYes = VpnRoutingService.EvaluateOpenConnectPrompt(
+            "Enter 'yes' to accept, 'no' to abort; anything else to view:", profile, state2);
+        Assert.Equal(OpenConnectPromptAction.Reply, certYes.Action);
+        Assert.Equal("yes", certYes.Reply);
+
+        // 8. Missing OTP when server prompts Passcode: -> aborts with diagnostic.
+        profile.TransientOtpCode = string.Empty;
+        var state3 = new OpenConnectPromptState { PasswordSentOnStdin = false };
+        var missingOtp = VpnRoutingService.EvaluateOpenConnectPrompt("Passcode:", profile, state3);
+        Assert.Equal(OpenConnectPromptAction.AbortMissingInput, missingOtp.Action);
+        Assert.False(string.IsNullOrWhiteSpace(missingOtp.DiagnosticMessage));
+
+        // 9. Non-prompt log line -> None.
+        var nonPrompt = VpnRoutingService.EvaluateOpenConnectPrompt("POST https://vpn.example.com", profile, state3);
+        Assert.Equal(OpenConnectPromptAction.None, nonPrompt.Action);
+    }
+
+    [Fact]
+    public void AutoStartService_BuildTaskXml_CreatesElevatedLogonTaskWithXmlEscaping()
+    {
+        var xml = AutoStartService.BuildTaskXml(
+            @"C:\Apps\Proxy & Starter\ProxyStarter.App.exe",
+            AutoStartService.StartupArgument,
+            runElevated: true,
+            userId: @"DESKTOP\Alice");
+
+        Assert.Contains("<RunLevel>HighestAvailable</RunLevel>", xml);
+        Assert.Contains("<LogonTrigger>", xml);
+        Assert.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml);
+        Assert.Contains("<Priority>4</Priority>", xml);
+        Assert.Contains(@"<Command>C:\Apps\Proxy &amp; Starter\ProxyStarter.App.exe</Command>", xml);
+        Assert.Contains($"<Arguments>{AutoStartService.StartupArgument}</Arguments>", xml);
+        Assert.Contains(@"<UserId>DESKTOP\Alice</UserId>", xml);
+    }
+
+    [Fact]
+    public void ProxyCorePath_DefaultPathMatchesDownloadTarget_AndIsRecognizedAsDefault()
+    {
+        foreach (var core in CoreCatalog.All)
+        {
+            var defaultPath = ProxyCorePath.GetDefaultCorePath(core.CoreType);
+            var downloadTarget = ProxyCorePath.ResolveDownloadTarget(core.RelativeExecutablePath);
+
+            Assert.Equal(downloadTarget, defaultPath);
+            Assert.True(CoreCatalog.IsDefaultPath(defaultPath));
+            Assert.True(CoreCatalog.IsDefaultPath(core.RelativeExecutablePath));
+        }
+
+        Assert.False(CoreCatalog.IsDefaultPath(@"D:\Custom\my-mihomo.exe"));
     }
 }

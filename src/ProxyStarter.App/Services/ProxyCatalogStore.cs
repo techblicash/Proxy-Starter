@@ -29,6 +29,20 @@ public sealed class ProxyCatalogStore
         _deserializer = new DeserializerBuilder().Build();
     }
 
+    public bool TryGetLastWriteTimeUtc(out DateTime lastWriteUtc)
+    {
+        if (File.Exists(_nodesPath) && File.Exists(_proxiesPath))
+        {
+            var nodesTime = File.GetLastWriteTimeUtc(_nodesPath);
+            var proxiesTime = File.GetLastWriteTimeUtc(_proxiesPath);
+            lastWriteUtc = nodesTime < proxiesTime ? nodesTime : proxiesTime;
+            return true;
+        }
+
+        lastWriteUtc = default;
+        return false;
+    }
+
     public IReadOnlyList<ProxyNode> LoadNodes()
     {
         lock (_sync)

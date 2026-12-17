@@ -300,16 +300,21 @@ public sealed class VpnController : IDisposable
             stdinLines.Add(password);
         }
 
-        if (!string.IsNullOrWhiteSpace(profile.TransientOtpCode))
+        var promptState = new OpenConnectPromptState
         {
-            stdinLines.Add(profile.TransientOtpCode.Trim());
-        }
+            PasswordSentOnStdin = !string.IsNullOrEmpty(password)
+        };
 
         // Apply routing policy BEFORE launching so VPN gateway bypass is ready immediately.
         _routingState.SetActivePolicy(policy);
         await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
 
-        await StartManagedVpnProcessAsync(executable, args, stdinLines, cancellationToken).ConfigureAwait(false);
+        await StartManagedVpnProcessAsync(
+            executable,
+            args,
+            stdinLines,
+            promptText => VpnRoutingService.EvaluateOpenConnectPrompt(promptText, profile, promptState),
+            cancellationToken).ConfigureAwait(false);
 
         var detectedAdapter = DetectAdapterName("OpenConnect", profile.AdapterName, "Wintun", "TAP-Windows");
         if (!string.IsNullOrWhiteSpace(detectedAdapter)
@@ -355,7 +360,12 @@ public sealed class VpnController : IDisposable
         _routingState.SetActivePolicy(policy);
         await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
 
-        await StartManagedVpnProcessAsync(executable, args, Array.Empty<string>(), cancellationToken).ConfigureAwait(false);
+        await StartManagedVpnProcessAsync(
+            executable,
+            args,
+            Array.Empty<string>(),
+            promptResponder: null,
+            cancellationToken).ConfigureAwait(false);
 
         var detectedAdapter = DetectAdapterName("OpenVPN", profile.AdapterName, "Wintun", "TAP-Windows");
         if (!string.IsNullOrWhiteSpace(detectedAdapter)
@@ -370,8 +380,10 @@ public sealed class VpnController : IDisposable
         string executablePath,
         IReadOnlyList<string> arguments,
         IReadOnlyList<string> stdinLines,
+        Func<string, OpenConnectPromptDecision>? promptResponder,
         CancellationToken cancellationToken)
     {
+        var keepStdinOpen = promptResponder is not null;
         var startInfo = new ProcessStartInfo
         {
             FileName = executablePath,
@@ -380,7 +392,7 @@ public sealed class VpnController : IDisposable
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            RedirectStandardInput = stdinLines.Count > 0,
+            RedirectStandardInput = stdinLines.Count > 0 || keepStdinOpen,
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
@@ -398,10 +410,14 @@ public sealed class VpnController : IDisposable
 
         var startupOutput = new StringBuilder();
         var outputLock = new object();
+        var stdinLock = new SemaphoreSlim(1, 1);
+        var connectedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exitedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? diagnosticHint = null;
 
-        process.OutputDataReceived += (_, e) =>
+        void RecordOutputLine(string level, string line)
         {
-            if (string.IsNullOrWhiteSpace(e.Data))
+            if (string.IsNullOrWhiteSpace(line))
             {
                 return;
             }
@@ -410,33 +426,20 @@ public sealed class VpnController : IDisposable
             {
                 if (startupOutput.Length < 4096)
                 {
-                    startupOutput.AppendLine(e.Data);
+                    startupOutput.AppendLine(line);
                 }
             }
 
-            EmitLog("INFO", e.Data);
-        };
-
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (string.IsNullOrWhiteSpace(e.Data))
+            EmitLog(level, line);
+            if (IsTunnelConnectedLine(line))
             {
-                return;
+                connectedTcs.TrySetResult(true);
             }
-
-            lock (outputLock)
-            {
-                if (startupOutput.Length < 4096)
-                {
-                    startupOutput.AppendLine(e.Data);
-                }
-            }
-
-            EmitLog("WARNING", e.Data);
-        };
+        }
 
         process.Exited += (_, _) =>
         {
+            exitedTcs.TrySetResult(true);
             if (ReferenceEquals(_vpnProcess, process))
             {
                 EmitLog("WARNING", $"VPN client process exited unexpectedly (code {SafeGetExitCode(process)}).");
@@ -447,15 +450,121 @@ public sealed class VpnController : IDisposable
         if (!process.Start())
         {
             process.Dispose();
+            stdinLock.Dispose();
             throw new InvalidOperationException($"Failed to start VPN client: {executablePath}");
         }
 
         _jobObject.TryAssignProcess(process);
-        process.BeginOutputReadLine();
-        process.BeginErrorReadLine();
+
+        Task? stdoutDrainTask = null;
+        Task? stderrDrainTask = null;
+
+        if (promptResponder is not null)
+        {
+            async Task<bool> HandlePromptIfNeededAsync(string partialText)
+            {
+                OpenConnectPromptDecision decision;
+                lock (outputLock)
+                {
+                    decision = promptResponder(partialText);
+                }
+
+                if (decision.Action == OpenConnectPromptAction.None)
+                {
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(decision.DiagnosticMessage))
+                {
+                    lock (outputLock)
+                    {
+                        diagnosticHint ??= decision.DiagnosticMessage;
+                    }
+                }
+
+                if (decision.Action == OpenConnectPromptAction.Reply)
+                {
+                    EmitLog("INFO", $"Answering VPN prompt '{partialText.Trim()}'...");
+                    await stdinLock.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        if (!process.HasExited)
+                        {
+                            await process.StandardInput.WriteLineAsync(decision.Reply).ConfigureAwait(false);
+                            await process.StandardInput.FlushAsync().ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        EmitLog("WARNING", $"Could not answer VPN prompt '{partialText.Trim()}': {ex.Message}");
+                    }
+                    finally
+                    {
+                        stdinLock.Release();
+                    }
+
+                    return true;
+                }
+
+                if (decision.Action == OpenConnectPromptAction.AbortMissingInput)
+                {
+                    EmitLog("WARNING", decision.DiagnosticMessage ?? $"VPN prompt '{partialText.Trim()}' requires missing input.");
+                    await stdinLock.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        process.StandardInput.Close();
+                    }
+                    catch
+                    {
+                    }
+                    finally
+                    {
+                        stdinLock.Release();
+                    }
+
+                    return true;
+                }
+
+                return false;
+            }
+
+            stdoutDrainTask = Task.Run(() => DrainStreamWithPromptDetectionAsync(
+                process.StandardOutput,
+                "INFO",
+                RecordOutputLine,
+                HandlePromptIfNeededAsync));
+
+            stderrDrainTask = Task.Run(() => DrainStreamWithPromptDetectionAsync(
+                process.StandardError,
+                "WARNING",
+                RecordOutputLine,
+                HandlePromptIfNeededAsync));
+        }
+        else
+        {
+            process.OutputDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(e.Data))
+                {
+                    RecordOutputLine("INFO", e.Data);
+                }
+            };
+
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (!string.IsNullOrWhiteSpace(e.Data))
+                {
+                    RecordOutputLine("WARNING", e.Data);
+                }
+            };
+
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+        }
 
         if (stdinLines.Count > 0)
         {
+            await stdinLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 foreach (var line in stdinLines)
@@ -464,31 +573,163 @@ public sealed class VpnController : IDisposable
                 }
 
                 await process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
-                process.StandardInput.Close();
+                if (!keepStdinOpen)
+                {
+                    process.StandardInput.Close();
+                }
             }
             catch (Exception ex)
             {
                 EmitLog("WARNING", $"Could not feed credentials to VPN stdin: {ex.Message}");
             }
+            finally
+            {
+                stdinLock.Release();
+            }
         }
 
         _vpnProcess = process;
 
-        // Wait briefly to catch immediate auth / config / privilege errors.
-        await Task.Delay(TimeSpan.FromMilliseconds(1500), cancellationToken).ConfigureAwait(false);
+        // Wait until tunnel reports connected, exits early with an error, or startup grace period completes.
+        var graceDelayTask = Task.Delay(TimeSpan.FromSeconds(6), cancellationToken);
+        await Task.WhenAny(connectedTcs.Task, exitedTcs.Task, graceDelayTask).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (process.HasExited)
         {
+            if (stdoutDrainTask is not null && stderrDrainTask is not null)
+            {
+                await Task.WhenAny(
+                    Task.WhenAll(stdoutDrainTask, stderrDrainTask),
+                    Task.Delay(250, CancellationToken.None)).ConfigureAwait(false);
+            }
+
             string details;
+            string? hint;
             lock (outputLock)
             {
                 details = startupOutput.ToString().Trim();
+                hint = diagnosticHint;
+            }
+
+            if (string.IsNullOrWhiteSpace(hint)
+                && !ElevationHelper.IsRunningAsAdministrator()
+                && IsLikelyPrivilegeFailure(details))
+            {
+                hint = "Creating the VPN virtual network adapter (Wintun / TAP) requires Administrator privileges. Please run Proxy Starter as Administrator.";
             }
 
             var code = SafeGetExitCode(process);
-            throw new InvalidOperationException(string.IsNullOrWhiteSpace(details)
-                ? $"VPN client exited immediately with code {code}."
-                : $"VPN client exited with code {code}:\n{details}");
+            var sb = new StringBuilder();
+            if (!string.IsNullOrWhiteSpace(hint))
+            {
+                sb.AppendLine(hint);
+                sb.AppendLine();
+            }
+
+            if (string.IsNullOrWhiteSpace(details))
+            {
+                sb.Append($"VPN client exited immediately with code {code}.");
+            }
+            else
+            {
+                sb.AppendLine($"VPN client exited with code {code}:");
+                sb.Append(details);
+            }
+
+            throw new InvalidOperationException(sb.ToString().Trim());
         }
+    }
+
+    private static async Task DrainStreamWithPromptDetectionAsync(
+        StreamReader reader,
+        string logLevel,
+        Action<string, string> recordLine,
+        Func<string, Task<bool>> handlePromptAsync)
+    {
+        var buffer = new char[1024];
+        var pending = new StringBuilder();
+        try
+        {
+            while (true)
+            {
+                var read = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    break;
+                }
+
+                for (var i = 0; i < read; i++)
+                {
+                    var ch = buffer[i];
+                    if (ch == '\r')
+                    {
+                        continue;
+                    }
+
+                    if (ch == '\n')
+                    {
+                        var line = pending.ToString();
+                        pending.Clear();
+                        recordLine(logLevel, line);
+                        if (line.Contains("accept", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await handlePromptAsync(line).ConfigureAwait(false);
+                        }
+                    }
+                    else
+                    {
+                        pending.Append(ch);
+                    }
+                }
+
+                if (pending.Length > 0)
+                {
+                    var trimmed = pending.ToString().Trim();
+                    if (trimmed.EndsWith(':') || trimmed.EndsWith('?'))
+                    {
+                        if (await handlePromptAsync(trimmed).ConfigureAwait(false))
+                        {
+                            recordLine(logLevel, trimmed);
+                            pending.Clear();
+                        }
+                    }
+                }
+            }
+
+            if (pending.Length > 0)
+            {
+                recordLine(logLevel, pending.ToString());
+                pending.Clear();
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool IsTunnelConnectedLine(string line)
+    {
+        return line.Contains("Connected as ", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("Configured as ", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("CSTP connected", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("Established DTLS", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("ESP session established", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("Initialization Sequence Completed", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsLikelyPrivilegeFailure(string output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return false;
+        }
+
+        return output.Contains("Access is denied", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("Wintun", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("TAP-Windows", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("OpenSCManager", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("elevation", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task DisconnectCoreInternalAsync(bool syncProxyCore, CancellationToken cancellationToken)

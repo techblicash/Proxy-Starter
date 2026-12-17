@@ -93,7 +93,7 @@ public sealed class AppSettingsStore
         settings.CoreType = NormalizeCoreType(settings.CoreType, settings.CorePath, settings.ConfigPath);
         if (CoreCatalog.IsDefaultPath(settings.CorePath))
         {
-            settings.CorePath = CoreCatalog.Get(settings.CoreType).RelativeExecutablePath;
+            settings.CorePath = ProxyCorePath.GetDefaultCorePath(settings.CoreType);
         }
         else
         {

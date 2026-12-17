@@ -262,6 +262,32 @@ public sealed class SubscriptionCacheStore
         }
     }
 
+    public DateTime? GetLatestWriteTimeUtc(string profileId)
+    {
+        if (string.IsNullOrWhiteSpace(profileId))
+        {
+            return null;
+        }
+
+        DateTime? latest = null;
+        var paths = new[] { GetNodesPath(profileId), GetProxiesPath(profileId), GetRawPath(profileId) };
+        foreach (var path in paths)
+        {
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            var timestamp = File.GetLastWriteTimeUtc(path);
+            if (latest is null || timestamp > latest.Value)
+            {
+                latest = timestamp;
+            }
+        }
+
+        return latest;
+    }
+
     public void Delete(string profileId)
     {
         if (string.IsNullOrWhiteSpace(profileId))

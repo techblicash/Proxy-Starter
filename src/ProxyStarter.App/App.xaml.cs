@@ -1,9 +1,9 @@
 using System;
+using System.Linq;
 using System.Windows;
 using System.Threading.Tasks;
 using System.Windows.Threading;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using ProxyStarter.App.Helpers;
 using ProxyStarter.App.Services;
 using ProxyStarter.App.ViewModels;
@@ -15,10 +15,10 @@ namespace ProxyStarter.App;
 
 public partial class App : System.Windows.Application
 {
-    private readonly IHost _host;
+    private readonly ServiceProvider _serviceProvider;
     private readonly SingleInstanceService? _singleInstance;
 
-    public static IServiceProvider Services => ((App)Current)._host.Services;
+    public static IServiceProvider Services => ((App)Current)._serviceProvider;
 
     public App() : this(null)
     {
@@ -27,105 +27,107 @@ public partial class App : System.Windows.Application
     public App(SingleInstanceService? singleInstance)
     {
         _singleInstance = singleInstance;
-        _host = Host.CreateDefaultBuilder()
-            .ConfigureServices((_, services) =>
+        var services = new ServiceCollection();
+        ConfigureServices(services);
+        _serviceProvider = services.BuildServiceProvider();
+    }
+
+    private static void ConfigureServices(IServiceCollection services)
+    {
+        services.AddHttpClient();
+        services.AddHttpClient("MihomoApi", client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(10);
+        })
+        .ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.HttpClientHandler
+        {
+            UseProxy = false
+        });
+        services.AddHttpClient("SubscriptionDirect")
+            .ConfigureHttpClient(client =>
             {
-                services.AddHttpClient();
-                services.AddHttpClient("MihomoApi", client =>
-                {
-                    client.Timeout = TimeSpan.FromSeconds(10);
-                })
-                .ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.HttpClientHandler
-                {
-                    UseProxy = false
-                });
-                services.AddHttpClient("SubscriptionDirect")
-                    .ConfigureHttpClient(client =>
-                    {
-                        client.Timeout = TimeSpan.FromSeconds(30);
-                    })
-                    .ConfigurePrimaryHttpMessageHandler(() =>
-                    {
-                        return new System.Net.Http.HttpClientHandler
-                        {
-                            AutomaticDecompression = System.Net.DecompressionMethods.All,
-                            UseProxy = false
-                        };
-                    });
-
-                services.AddHttpClient("SubscriptionSystemProxy")
-                    .ConfigureHttpClient(client =>
-                    {
-                        client.Timeout = TimeSpan.FromSeconds(30);
-                    })
-                    .ConfigurePrimaryHttpMessageHandler(() =>
-                    {
-                        return new System.Net.Http.WinHttpHandler
-                        {
-                            AutomaticDecompression = System.Net.DecompressionMethods.All,
-                            WindowsProxyUsePolicy = System.Net.Http.WindowsProxyUsePolicy.UseWinInetProxy
-                        };
-                    });
-                services.AddSingleton<AppSettingsStore>();
-                services.AddSingleton<SubscriptionStore>();
-                services.AddSingleton<DefaultRulesService>();
-                services.AddSingleton<SubscriptionCacheStore>();
-                services.AddSingleton<ProxyCatalogStore>();
-                services.AddSingleton<SubscriptionParser>();
-                services.AddSingleton<SubscriptionService>();
-                services.AddSingleton<RulesStore>();
-                services.AddSingleton<VpnStore>();
-                services.AddSingleton<VpnRoutingState>();
-                services.AddSingleton<VpnClientDownloadService>();
-                services.AddSingleton<ConfigWriter>();
-                services.AddSingleton<SingBoxConfigWriter>();
-                services.AddSingleton<MihomoCoreAdapter>();
-                services.AddSingleton<SingBoxCoreAdapter>();
-                services.AddSingleton<ProxyCoreAdapterFactory>();
-                services.AddSingleton<CoreDownloadService>();
-                services.AddSingleton<SoftwareUpdateService>();
-                services.AddSingleton<SystemProxyService>();
-                services.AddSingleton<IMihomoProcessService, MihomoProcessService>();
-                services.AddSingleton<CoreController>();
-                services.AddSingleton<CoreHealthMonitorService>();
-                services.AddSingleton<TrafficMonitorService>();
-                services.AddSingleton<ConnectionMonitorService>();
-                services.AddSingleton<ConnectionsMonitorService>();
-                services.AddSingleton<MihomoLogService>();
-                services.AddSingleton<VpnController>();
-                services.AddSingleton<MihomoApiClient>();
-                services.AddSingleton<LatencyTestService>();
-                services.AddSingleton<SubscriptionAutoUpdateService>();
-                services.AddSingleton<AutoStartService>();
-                services.AddSingleton<QosPolicyService>();
-                services.AddSingleton<IDialogService, DialogService>();
-                services.AddSingleton<AppThemeService>();
-                services.AddSingleton<LocalizationService>();
-                services.AddSingleton<IWindowService, WindowService>();
-                services.AddSingleton<INavigationViewPageProvider, NavigationViewPageProvider>();
-                services.AddSingleton<INavigationService, NavigationService>();
-                services.AddSingleton<MainWindowViewModel>();
-                services.AddSingleton<MainWindow>();
-
-                services.AddTransient<DashboardViewModel>();
-                services.AddTransient<ProfilesViewModel>();
-                services.AddSingleton<NodesViewModel>();
-                services.AddSingleton<VpnViewModel>();
-                services.AddTransient<RulesViewModel>();
-                services.AddTransient<LogsViewModel>();
-                services.AddTransient<ConnectionsViewModel>();
-                services.AddTransient<SettingsViewModel>();
-
-                services.AddTransient<DashboardPage>();
-                services.AddTransient<ProfilesPage>();
-                services.AddTransient<NodesPage>();
-                services.AddTransient<VpnPage>();
-                services.AddTransient<RulesPage>();
-                services.AddTransient<LogsPage>();
-                services.AddTransient<ConnectionsPage>();
-                services.AddTransient<SettingsPage>();
+                client.Timeout = TimeSpan.FromSeconds(30);
             })
-            .Build();
+            .ConfigurePrimaryHttpMessageHandler(() =>
+            {
+                return new System.Net.Http.HttpClientHandler
+                {
+                    AutomaticDecompression = System.Net.DecompressionMethods.All,
+                    UseProxy = false
+                };
+            });
+
+        services.AddHttpClient("SubscriptionSystemProxy")
+            .ConfigureHttpClient(client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(30);
+            })
+            .ConfigurePrimaryHttpMessageHandler(() =>
+            {
+                return new System.Net.Http.WinHttpHandler
+                {
+                    AutomaticDecompression = System.Net.DecompressionMethods.All,
+                    WindowsProxyUsePolicy = System.Net.Http.WindowsProxyUsePolicy.UseWinInetProxy
+                };
+            });
+        services.AddSingleton<AppSettingsStore>();
+        services.AddSingleton<SubscriptionStore>();
+        services.AddSingleton<DefaultRulesService>();
+        services.AddSingleton<SubscriptionCacheStore>();
+        services.AddSingleton<ProxyCatalogStore>();
+        services.AddSingleton<SubscriptionParser>();
+        services.AddSingleton<SubscriptionService>();
+        services.AddSingleton<RulesStore>();
+        services.AddSingleton<VpnStore>();
+        services.AddSingleton<VpnRoutingState>();
+        services.AddSingleton<VpnClientDownloadService>();
+        services.AddSingleton<ConfigWriter>();
+        services.AddSingleton<SingBoxConfigWriter>();
+        services.AddSingleton<MihomoCoreAdapter>();
+        services.AddSingleton<SingBoxCoreAdapter>();
+        services.AddSingleton<ProxyCoreAdapterFactory>();
+        services.AddSingleton<CoreDownloadService>();
+        services.AddSingleton<SoftwareUpdateService>();
+        services.AddSingleton<SystemProxyService>();
+        services.AddSingleton<IMihomoProcessService, MihomoProcessService>();
+        services.AddSingleton<CoreController>();
+        services.AddSingleton<CoreHealthMonitorService>();
+        services.AddSingleton<TrafficMonitorService>();
+        services.AddSingleton<ConnectionMonitorService>();
+        services.AddSingleton<ConnectionsMonitorService>();
+        services.AddSingleton<MihomoLogService>();
+        services.AddSingleton<VpnController>();
+        services.AddSingleton<MihomoApiClient>();
+        services.AddSingleton<LatencyTestService>();
+        services.AddSingleton<SubscriptionAutoUpdateService>();
+        services.AddSingleton<AutoStartService>();
+        services.AddSingleton<QosPolicyService>();
+        services.AddSingleton<IDialogService, DialogService>();
+        services.AddSingleton<AppThemeService>();
+        services.AddSingleton<LocalizationService>();
+        services.AddSingleton<IWindowService, WindowService>();
+        services.AddSingleton<INavigationViewPageProvider, NavigationViewPageProvider>();
+        services.AddSingleton<INavigationService, NavigationService>();
+        services.AddSingleton<MainWindowViewModel>();
+        services.AddSingleton<MainWindow>();
+
+        services.AddTransient<DashboardViewModel>();
+        services.AddTransient<ProfilesViewModel>();
+        services.AddSingleton<NodesViewModel>();
+        services.AddSingleton<VpnViewModel>();
+        services.AddTransient<RulesViewModel>();
+        services.AddTransient<LogsViewModel>();
+        services.AddTransient<ConnectionsViewModel>();
+        services.AddTransient<SettingsViewModel>();
+
+        services.AddTransient<DashboardPage>();
+        services.AddTransient<ProfilesPage>();
+        services.AddTransient<NodesPage>();
+        services.AddTransient<VpnPage>();
+        services.AddTransient<RulesPage>();
+        services.AddTransient<LogsPage>();
+        services.AddTransient<ConnectionsPage>();
+        services.AddTransient<SettingsPage>();
     }
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -143,49 +145,25 @@ public partial class App : System.Windows.Application
         try
         {
             DpiHelper.EnsurePerMonitorV2();
-            await _host.StartAsync();
 
-            var settingsStore = _host.Services.GetRequiredService<AppSettingsStore>();
-            var systemProxyService = _host.Services.GetRequiredService<SystemProxyService>();
-            systemProxyService.Restore();
-            var localizationService = _host.Services.GetRequiredService<LocalizationService>();
-            localizationService.ApplyLanguage(settingsStore.Settings.Language);
+            var settingsStore = _serviceProvider.GetRequiredService<AppSettingsStore>();
+            var settings = settingsStore.Settings;
 
-            try
-            {
-                var subscriptionStore = _host.Services.GetRequiredService<SubscriptionStore>();
-                var subscriptionService = _host.Services.GetRequiredService<SubscriptionService>();
-                subscriptionService.RebuildCatalogFromCache(subscriptionStore.Load());
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.Log(ex, "Startup: RebuildCatalogFromCache");
-            }
+            var localizationService = _serviceProvider.GetRequiredService<LocalizationService>();
+            localizationService.ApplyLanguage(settings.Language);
 
-            var qosPolicyService = _host.Services.GetRequiredService<QosPolicyService>();
-            _ = qosPolicyService.ApplyAsync(settingsStore.Settings, silent: true);
-
-            var subscriptionAutoUpdate = _host.Services.GetRequiredService<SubscriptionAutoUpdateService>();
-            subscriptionAutoUpdate.Start();
-
-            var logService = _host.Services.GetRequiredService<MihomoLogService>();
-            logService.Start();
-
-            var coreHealthMonitor = _host.Services.GetRequiredService<CoreHealthMonitorService>();
-            coreHealthMonitor.Start();
-
-            var window = _host.Services.GetRequiredService<MainWindow>();
+            var window = _serviceProvider.GetRequiredService<MainWindow>();
             Current.MainWindow = window;
 
-            var windowService = _host.Services.GetRequiredService<IWindowService>();
+            var windowService = _serviceProvider.GetRequiredService<IWindowService>();
             _singleInstance?.StartListening(() =>
             {
                 Dispatcher.BeginInvoke(() => windowService.ShowMainWindow(), DispatcherPriority.Normal);
             });
 
-            var themeService = _host.Services.GetRequiredService<AppThemeService>();
-            themeService.ApplyTheme(settingsStore.Settings.Theme, window);
-            var settings = settingsStore.Settings;
+            var themeService = _serviceProvider.GetRequiredService<AppThemeService>();
+            themeService.ApplyTheme(settings.Theme, window);
+
             var startInTray = settings.HideToTrayOnWindowsStartup
                 && e.Args.Contains(AutoStartService.StartupArgument, StringComparer.OrdinalIgnoreCase);
             if (!startInTray)
@@ -195,9 +173,57 @@ public partial class App : System.Windows.Application
 
             base.OnStartup(e);
 
+            // Run non-UI startup preparation asynchronously so the main window/tray appears immediately.
+            var startupPrepTask = Task.Run(() =>
+            {
+                try
+                {
+                    var systemProxyService = _serviceProvider.GetRequiredService<SystemProxyService>();
+                    systemProxyService.Restore();
+                }
+                catch (Exception ex)
+                {
+                    CrashLogger.Log(ex, "Startup: Restore system proxy");
+                }
+
+                try
+                {
+                    var autoStartService = _serviceProvider.GetRequiredService<AutoStartService>();
+                    autoStartService.SyncOnStartup(settings);
+                }
+                catch (Exception ex)
+                {
+                    CrashLogger.Log(ex, "Startup: Sync auto-start");
+                }
+
+                try
+                {
+                    var subscriptionStore = _serviceProvider.GetRequiredService<SubscriptionStore>();
+                    var subscriptionService = _serviceProvider.GetRequiredService<SubscriptionService>();
+                    subscriptionService.RebuildCatalogFromCacheIfNeeded(subscriptionStore.Load());
+                }
+                catch (Exception ex)
+                {
+                    CrashLogger.Log(ex, "Startup: RebuildCatalogFromCache");
+                }
+            });
+
+            var qosPolicyService = _serviceProvider.GetRequiredService<QosPolicyService>();
+            _ = qosPolicyService.ApplyAsync(settings, silent: true);
+
+            var subscriptionAutoUpdate = _serviceProvider.GetRequiredService<SubscriptionAutoUpdateService>();
+            subscriptionAutoUpdate.Start();
+
+            var logService = _serviceProvider.GetRequiredService<MihomoLogService>();
+            logService.Start();
+
+            var coreHealthMonitor = _serviceProvider.GetRequiredService<CoreHealthMonitorService>();
+            coreHealthMonitor.Start();
+
             if (settings.AutoStartCore)
             {
-                var viewModel = _host.Services.GetRequiredService<MainWindowViewModel>();
+                await startupPrepTask;
+                var viewModel = _serviceProvider.GetRequiredService<MainWindowViewModel>();
                 await viewModel.ToggleCoreCommand.ExecuteAsync(null);
             }
         }
@@ -246,7 +272,7 @@ public partial class App : System.Windows.Application
 
             try
             {
-                _host.Services.GetService<SystemProxyService>()?.Restore();
+                _serviceProvider.GetService<SystemProxyService>()?.Restore();
             }
             catch
             {
@@ -269,13 +295,13 @@ public partial class App : System.Windows.Application
         try
         {
             using var shutdownCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5));
-            var vpnController = _host.Services.GetService<VpnController>();
+            var vpnController = _serviceProvider.GetService<VpnController>();
             if (vpnController is not null)
             {
                 Task.Run(() => vpnController.DisconnectAsync(shutdownCts.Token)).GetAwaiter().GetResult();
             }
 
-            var coreController = _host.Services.GetService<CoreController>();
+            var coreController = _serviceProvider.GetService<CoreController>();
             if (coreController is not null)
             {
                 Task.Run(() => coreController.StopAsync(shutdownCts.Token)).GetAwaiter().GetResult();
@@ -289,7 +315,7 @@ public partial class App : System.Windows.Application
         {
             try
             {
-                _host.Services.GetService<SystemProxyService>()?.Restore();
+                _serviceProvider.GetService<SystemProxyService>()?.Restore();
             }
             catch (Exception ex)
             {
@@ -299,16 +325,11 @@ public partial class App : System.Windows.Application
 
         try
         {
-            using var hostStopCts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(3));
-            Task.Run(() => _host.StopAsync(hostStopCts.Token)).GetAwaiter().GetResult();
+            _serviceProvider.Dispose();
         }
         catch (Exception ex)
         {
-            CrashLogger.Log(ex, "OnExit: Stop host");
-        }
-        finally
-        {
-            _host.Dispose();
+            CrashLogger.Log(ex, "OnExit: Dispose service provider");
         }
 
         base.OnExit(e);

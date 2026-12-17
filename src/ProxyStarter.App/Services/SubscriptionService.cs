@@ -157,6 +157,41 @@ public sealed class SubscriptionService
         }
     }
 
+    public bool RebuildCatalogFromCacheIfNeeded(IEnumerable<SubscriptionProfile> profiles)
+    {
+        var profileList = profiles.ToList();
+        if (_proxyCatalogStore.TryGetLastWriteTimeUtc(out var catalogWriteUtc))
+        {
+            var subscriptionsFile = Path.Combine(AppPaths.DataDirectory, "subscriptions.json");
+            var subscriptionsNewer = File.Exists(subscriptionsFile)
+                && File.GetLastWriteTimeUtc(subscriptionsFile) > catalogWriteUtc;
+
+            if (!subscriptionsNewer)
+            {
+                var enabledProfiles = profileList
+                    .Where(profile => profile.IsEnabled && !string.IsNullOrWhiteSpace(profile.Id))
+                    .ToList();
+                var anyCacheNewer = enabledProfiles.Any(profile =>
+                {
+                    var cacheWriteUtc = _cacheStore.GetLatestWriteTimeUtc(profile.Id);
+                    return cacheWriteUtc.HasValue && cacheWriteUtc.Value > catalogWriteUtc;
+                });
+
+                if (!anyCacheNewer)
+                {
+                    var existingNodes = _proxyCatalogStore.LoadNodes();
+                    if (enabledProfiles.Count == 0 ? existingNodes.Count == 0 : existingNodes.Count > 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        RebuildCatalogFromCache(profileList);
+        return true;
+    }
+
     public void RebuildCatalogFromCache(IEnumerable<SubscriptionProfile> profiles)
     {
         var proxies = new List<Dictionary<string, object>>();
