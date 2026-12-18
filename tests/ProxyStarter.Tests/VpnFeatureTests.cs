@@ -154,8 +154,8 @@ public sealed class VpnFeatureTests
             RouteCidrs = "10.0.0.0/8\n172.16.10.0/24"
         };
         motionProProfile.SetPassword("secret-pass");
-        var mpPolicy = VpnRoutingService.BuildPolicy(motionProProfile);
-        var ocArgs = VpnRoutingService.BuildOpenConnectArguments(motionProProfile, mpPolicy, @"C:\temp\split.cmd");
+        var mpPolicy = VpnRoutingService.BuildPolicy(motionProProfile, resolvedGatewayIps: new[] { "198.51.100.42" });
+        var ocArgs = VpnRoutingService.BuildOpenConnectArguments(motionProProfile, mpPolicy, @"C:\temp\split.wsf");
 
         Assert.Contains("--protocol=array", ocArgs);
         Assert.Contains("--user=alice", ocArgs);
@@ -163,14 +163,58 @@ public sealed class VpnFeatureTests
         Assert.Contains("--passwd-on-stdin", ocArgs);
         Assert.DoesNotContain("--non-inter", ocArgs);
         Assert.Contains("--no-cert-check", ocArgs);
-        Assert.Contains(@"--script=C:\temp\split.cmd", ocArgs);
+        Assert.Contains(@"--script=C:\temp\split.wsf", ocArgs);
         Assert.Equal("https://vpn.company.com", ocArgs[^1]);
 
-        var wrapper = VpnRoutingService.BuildOpenConnectSplitWrapperCmd(mpPolicy, @"C:\OpenConnect\vpnc-script-win.js");
-        Assert.Contains("set CISCO_SPLIT_INC=2", wrapper);
-        Assert.Contains("set CISCO_SPLIT_INC_0_ADDR=10.0.0.0", wrapper);
-        Assert.Contains("set CISCO_SPLIT_INC_0_MASK=255.0.0.0", wrapper);
-        Assert.Contains("set INTERNAL_IP4_DNS=", wrapper);
+        var mihomoRules = VpnRoutingService.BuildMihomoLeadingRules(mpPolicy);
+        Assert.Contains("IP-CIDR,198.51.100.42/32,DIRECT,no-resolve", mihomoRules);
+        var tunExcludes = VpnRoutingService.BuildOsTunnelExcludeCidrs(mpPolicy);
+        Assert.Contains("198.51.100.42/32", tunExcludes);
+
+        var wrapper = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(
+            mpPolicy,
+            @"C:\OpenConnect\vpnc-script-win.js",
+            "192.168.1.1");
+        var parsedXml = System.Xml.Linq.XDocument.Parse(wrapper);
+        Assert.Equal("job", parsedXml.Root?.Name.LocalName);
+        Assert.Contains("language=\"JScript\"", wrapper);
+        Assert.Contains("{addr:\"10.0.0.0\",mask:\"255.0.0.0\",len:\"8\"}", wrapper);
+        Assert.Contains("{addr:\"172.16.10.0\",mask:\"255.255.255.0\",len:\"24\"}", wrapper);
+        Assert.Contains("__ps_physGw = \"192.168.1.1\"", wrapper);
+        Assert.Contains("__ps_baseScript = \"C:\\\\OpenConnect\\\\vpnc-script-win.js\"", wrapper);
+        Assert.Contains("__ps_env(\"INTERNAL_IP4_DNS\") = \"\"", wrapper);
+        Assert.Contains("CISCO_SPLIT_INC", wrapper);
+
+        if (OperatingSystem.IsWindows())
+        {
+            var tempWsf = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-test-{Guid.NewGuid():N}.wsf");
+            try
+            {
+                System.IO.File.WriteAllText(tempWsf, wrapper, new System.Text.UTF8Encoding(false));
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cscript.exe",
+                    Arguments = $"//nologo \"{tempWsf}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                psi.Environment["reason"] = "pre-init";
+                using var proc = System.Diagnostics.Process.Start(psi)!;
+                var stdOut = proc.StandardOutput.ReadToEnd();
+                var stdErr = proc.StandardError.ReadToEnd();
+                proc.WaitForExit(10_000);
+                Assert.True(proc.ExitCode == 0, $"cscript failed (exit {proc.ExitCode}): {stdErr}\n{stdOut}");
+            }
+            finally
+            {
+                if (System.IO.File.Exists(tempWsf))
+                {
+                    System.IO.File.Delete(tempWsf);
+                }
+            }
+        }
 
         var ovpnProfile = new VpnProfile
         {

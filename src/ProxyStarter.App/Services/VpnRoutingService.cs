@@ -22,7 +22,10 @@ public static class VpnRoutingService
     public const string SingBoxVpnDirectTag = "vpn-direct";
     public const string SingBoxVpnDnsTag = "dns-vpn";
 
-    public static VpnRoutingPolicy BuildPolicy(VpnProfile profile, string? detectedAdapterName = null)
+    public static VpnRoutingPolicy BuildPolicy(
+        VpnProfile profile,
+        string? detectedAdapterName = null,
+        IReadOnlyList<string>? resolvedGatewayIps = null)
     {
         var gatewayHost = ExtractGatewayHost(profile);
         var isGatewayIp = IPAddress.TryParse(gatewayHost, out _);
@@ -125,6 +128,12 @@ public static class VpnRoutingService
             ? detectedAdapterName.Trim()
             : profile.AdapterName.Trim();
 
+        var normalizedGatewayIps = (resolvedGatewayIps ?? Array.Empty<string>())
+            .Where(ip => !string.IsNullOrWhiteSpace(ip) && IPAddress.TryParse(ip.Trim(), out _))
+            .Select(ip => IPAddress.Parse(ip.Trim()).ToString())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         return new VpnRoutingPolicy
         {
             Profile = profile.Clone(),
@@ -136,7 +145,8 @@ public static class VpnRoutingService
             DomainKeywords = domainKeywords,
             IpCidrsV4 = ipCidrsV4,
             IpCidrsV6 = ipCidrsV6,
-            DnsServers = dnsServers
+            DnsServers = dnsServers,
+            ResolvedGatewayIps = normalizedGatewayIps
         };
     }
 
@@ -144,7 +154,7 @@ public static class VpnRoutingService
     {
         var rules = new List<string>();
 
-        // 1. Always bypass the VPN gateway itself so the tunnel never loops through the proxy.
+        // 1. Always bypass the VPN gateway itself (domain and resolved IPs) so the tunnel never loops through the proxy.
         if (!string.IsNullOrWhiteSpace(policy.GatewayHost))
         {
             if (policy.IsGatewayIp && IPAddress.TryParse(policy.GatewayHost, out var ip))
@@ -157,6 +167,20 @@ public static class VpnRoutingService
             else
             {
                 rules.Add($"DOMAIN,{policy.GatewayHost},DIRECT");
+            }
+        }
+
+        foreach (var gwIpRaw in policy.ResolvedGatewayIps)
+        {
+            if (IPAddress.TryParse(gwIpRaw, out var gwIp))
+            {
+                var rule = gwIp.AddressFamily == AddressFamily.InterNetworkV6
+                    ? $"IP-CIDR6,{gwIp}/128,DIRECT,no-resolve"
+                    : $"IP-CIDR,{gwIp}/32,DIRECT,no-resolve";
+                if (!rules.Contains(rule, StringComparer.OrdinalIgnoreCase))
+                {
+                    rules.Add(rule);
+                }
             }
         }
 
@@ -405,7 +429,7 @@ public static class VpnRoutingService
     {
         var rules = new List<Dictionary<string, object>>();
 
-        // 1. Always bypass VPN gateway itself directly.
+        // 1. Always bypass VPN gateway itself (domain and resolved IPs) directly.
         if (!string.IsNullOrWhiteSpace(policy.GatewayHost))
         {
             if (policy.IsGatewayIp && IPAddress.TryParse(policy.GatewayHost, out var ip))
@@ -425,6 +449,23 @@ public static class VpnRoutingService
                     ["outbound"] = "direct"
                 });
             }
+        }
+
+        var gatewayIpCidrs = policy.ResolvedGatewayIps
+            .Select(ip => IPAddress.TryParse(ip, out var parsed)
+                ? (parsed.AddressFamily == AddressFamily.InterNetworkV6 ? $"{parsed}/128" : $"{parsed}/32")
+                : null)
+            .Where(cidr => !string.IsNullOrWhiteSpace(cidr))
+            .Cast<string>()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (gatewayIpCidrs.Length > 0)
+        {
+            rules.Add(new Dictionary<string, object>
+            {
+                ["ip_cidr"] = gatewayIpCidrs,
+                ["outbound"] = "direct"
+            });
         }
 
         // 2. Domain rules -> VPN outbound.
@@ -525,6 +566,18 @@ public static class VpnRoutingService
             if (seen.Add(hostCidr))
             {
                 list.Add(hostCidr);
+            }
+        }
+
+        foreach (var gwIpRaw in policy.ResolvedGatewayIps)
+        {
+            if (IPAddress.TryParse(gwIpRaw, out var gwIp))
+            {
+                var hostCidr = gwIp.AddressFamily == AddressFamily.InterNetworkV6 ? $"{gwIp}/128" : $"{gwIp}/32";
+                if (seen.Add(hostCidr))
+                {
+                    list.Add(hostCidr);
+                }
             }
         }
 
@@ -687,7 +740,7 @@ public static class VpnRoutingService
             args.Add("--no-cert-check");
         }
 
-        if (profile.SplitTunnelOnly && !string.IsNullOrWhiteSpace(splitScriptPath))
+        if (!string.IsNullOrWhiteSpace(splitScriptPath))
         {
             args.Add($"--script={splitScriptPath}");
         }
@@ -875,41 +928,174 @@ public static class VpnRoutingService
     }
 
     /// <summary>
-    /// Builds a Windows wrapper script for OpenConnect vpnc-script that strips 0.0.0.0/0 default route
-    /// hijacking and restricts split-include routes to configured intranet CIDRs so the proxy stays functional.
+    /// Builds a Windows Script File (.wsf) wrapper executed natively by OpenConnect's <c>cscript.exe</c>
+    /// host (immune to broken <c>.js</c> file associations on Windows). In split-tunnel mode, it merges
+    /// server-pushed split-include routes (stripping 0.0.0.0/0 catch-alls) with configured intranet CIDRs,
+    /// prevents global DNS hijacking, patches <c>getDefaultGateway()</c> so the VPN outer route uses the
+    /// real physical LAN gateway instead of the proxy TUN adapter, and runs <c>vpnc-script-win.js</c>.
     /// </summary>
-    public static string BuildOpenConnectSplitWrapperCmd(VpnRoutingPolicy policy, string? baseVpncScriptPath)
+    public static string BuildOpenConnectSplitWrapperWsf(
+        VpnRoutingPolicy policy,
+        string? baseVpncScriptPath,
+        string? physicalGatewayIpv4 = null)
     {
-        var sb = new StringBuilder();
-        sb.AppendLine("@echo off");
-        sb.AppendLine("setlocal enabledelayedexpansion");
-        sb.AppendLine("REM Proxy Starter split-tunnel wrapper: prevents SSL VPN from hijacking default gateway (0.0.0.0/0).");
+        var splitOnly = policy.Profile.SplitTunnelOnly;
+        var safeBasePath = EscapeJsString(baseVpncScriptPath ?? string.Empty);
+        var safePhysicalGw = !string.IsNullOrWhiteSpace(physicalGatewayIpv4)
+            && IPAddress.TryParse(physicalGatewayIpv4.Trim(), out var parsedGw)
+            && parsedGw.AddressFamily == AddressFamily.InterNetwork
+            ? parsedGw.ToString()
+            : string.Empty;
 
-        var cidrs = policy.IpCidrsV4;
-        if (cidrs.Count > 0)
+        var configuredRoutesJs = new StringBuilder();
+        configuredRoutesJs.Append('[');
+        var firstRoute = true;
+        foreach (var cidr in policy.IpCidrsV4)
         {
-            sb.AppendLine($"set CISCO_SPLIT_INC={cidrs.Count}");
-            for (var i = 0; i < cidrs.Count; i++)
+            if (!TrySplitIpv4Cidr(cidr, out var network, out var netmask, out var prefixLen))
             {
-                if (TrySplitIpv4Cidr(cidrs[i], out var network, out var netmask, out var prefixLen))
-                {
-                    sb.AppendLine($"set CISCO_SPLIT_INC_{i}_ADDR={network}");
-                    sb.AppendLine($"set CISCO_SPLIT_INC_{i}_MASK={netmask}");
-                    sb.AppendLine($"set CISCO_SPLIT_INC_{i}_MASKLEN={prefixLen}");
-                }
+                continue;
             }
+
+            if (!firstRoute)
+            {
+                configuredRoutesJs.Append(',');
+            }
+
+            firstRoute = false;
+            configuredRoutesJs.Append("{addr:\"")
+                .Append(network)
+                .Append("\",mask:\"")
+                .Append(netmask)
+                .Append("\",len:\"")
+                .Append(prefixLen.ToString(CultureInfo.InvariantCulture))
+                .Append("\"}");
         }
+        configuredRoutesJs.Append(']');
 
-        // Prevent overwriting global system DNS when split-tunneling alongside Proxy-Starter.
-        sb.AppendLine("set INTERNAL_IP4_DNS=");
-
-        if (!string.IsNullOrWhiteSpace(baseVpncScriptPath))
-        {
-            sb.AppendLine($"cscript //nologo \"{baseVpncScriptPath}\"");
-        }
-
-        sb.AppendLine("exit /b %ERRORLEVEL%");
+        var sb = new StringBuilder();
+        sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+        sb.AppendLine("<job>");
+        sb.AppendLine("<script language=\"JScript\"><![CDATA[");
+        sb.AppendLine("// Proxy Starter OpenConnect Windows Script Host wrapper (.wsf)");
+        sb.AppendLine("var __ps_ws = WScript.CreateObject(\"WScript.Shell\");");
+        sb.AppendLine("var __ps_env = __ps_ws.Environment(\"Process\");");
+        sb.AppendLine("var __ps_fso = WScript.CreateObject(\"Scripting.FileSystemObject\");");
+        sb.AppendLine($"var __ps_splitOnly = {(splitOnly ? "true" : "false")};");
+        sb.AppendLine($"var __ps_baseScript = \"{safeBasePath}\";");
+        sb.AppendLine($"var __ps_physGw = \"{EscapeJsString(safePhysicalGw)}\";");
+        sb.AppendLine($"var __ps_cfgRoutes = {configuredRoutesJs};");
+        sb.AppendLine();
+        sb.AppendLine("function __ps_isCatchAll(addr, maskLen) {");
+        sb.AppendLine("    if (!addr) { return true; }");
+        sb.AppendLine("    var len = parseInt(maskLen, 10);");
+        sb.AppendLine("    if (addr === \"0.0.0.0\" && (isNaN(len) || len <= 1)) { return true; }");
+        sb.AppendLine("    if (addr === \"128.0.0.0\" && len === 1) { return true; }");
+        sb.AppendLine("    return false;");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("if (__ps_splitOnly) {");
+        sb.AppendLine("    var __ps_merged = [];");
+        sb.AppendLine("    var __ps_seen = {};");
+        sb.AppendLine("    function __ps_addRoute(addr, mask, len) {");
+        sb.AppendLine("        if (!addr || !mask) { return; }");
+        sb.AppendLine("        var key = addr + \"/\" + len;");
+        sb.AppendLine("        if (__ps_seen[key]) { return; }");
+        sb.AppendLine("        __ps_seen[key] = true;");
+        sb.AppendLine("        __ps_merged.push({ addr: addr, mask: mask, len: String(len) });");
+        sb.AppendLine("    }");
+        sb.AppendLine("    var __ps_srvCount = parseInt(__ps_env(\"CISCO_SPLIT_INC\"), 10);");
+        sb.AppendLine("    if (!isNaN(__ps_srvCount) && __ps_srvCount > 0) {");
+        sb.AppendLine("        for (var __ps_i = 0; __ps_i < __ps_srvCount; __ps_i++) {");
+        sb.AppendLine("            var __ps_a = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_i + \"_ADDR\");");
+        sb.AppendLine("            var __ps_m = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_i + \"_MASK\");");
+        sb.AppendLine("            var __ps_l = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_i + \"_MASKLEN\");");
+        sb.AppendLine("            if (!__ps_isCatchAll(__ps_a, __ps_l)) {");
+        sb.AppendLine("                __ps_addRoute(__ps_a, __ps_m, __ps_l);");
+        sb.AppendLine("            }");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine("    for (var __ps_j = 0; __ps_j < __ps_cfgRoutes.length; __ps_j++) {");
+        sb.AppendLine("        __ps_addRoute(__ps_cfgRoutes[__ps_j].addr, __ps_cfgRoutes[__ps_j].mask, __ps_cfgRoutes[__ps_j].len);");
+        sb.AppendLine("    }");
+        sb.AppendLine("    if (__ps_merged.length > 0) {");
+        sb.AppendLine("        __ps_env(\"CISCO_SPLIT_INC\") = String(__ps_merged.length);");
+        sb.AppendLine("        for (var __ps_k = 0; __ps_k < __ps_merged.length; __ps_k++) {");
+        sb.AppendLine("            __ps_env(\"CISCO_SPLIT_INC_\" + __ps_k + \"_ADDR\") = __ps_merged[__ps_k].addr;");
+        sb.AppendLine("            __ps_env(\"CISCO_SPLIT_INC_\" + __ps_k + \"_MASK\") = __ps_merged[__ps_k].mask;");
+        sb.AppendLine("            __ps_env(\"CISCO_SPLIT_INC_\" + __ps_k + \"_MASKLEN\") = __ps_merged[__ps_k].len;");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine("    __ps_env(\"INTERNAL_IP4_DNS\") = \"\";");
+        sb.AppendLine("    __ps_env(\"INTERNAL_IP6_DNS\") = \"\";");
+        sb.AppendLine("    if (__ps_env(\"INTERNAL_IP6_ADDRESS\") && !__ps_env(\"CISCO_IPV6_SPLIT_INC\")) {");
+        sb.AppendLine("        __ps_env(\"INTERNAL_IP6_ADDRESS\") = \"\";");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("if (__ps_env(\"INTERNAL_IP4_NBNS\") === \"0.0.0.0\") {");
+        sb.AppendLine("    __ps_env(\"INTERNAL_IP4_NBNS\") = \"\";");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("if (__ps_baseScript && __ps_fso.FileExists(__ps_baseScript)) {");
+        sb.AppendLine("    var __ps_stream = __ps_fso.OpenTextFile(__ps_baseScript, 1, false);");
+        sb.AppendLine("    var __ps_code = __ps_stream.ReadAll();");
+        sb.AppendLine("    __ps_stream.Close();");
+        sb.AppendLine("    if (__ps_physGw) {");
+        sb.AppendLine("        __ps_code = __ps_code.replace(/function\\s+getDefaultGateway\\s*\\(\\s*\\)\\s*\\{/, \"function getDefaultGateway() { return \\\"\" + __ps_physGw + \"\\\";\");");
+        sb.AppendLine("    }");
+        sb.AppendLine("    eval(__ps_code);");
+        sb.AppendLine("} else {");
+        sb.AppendLine("    var __ps_comspec = __ps_ws.ExpandEnvironmentStrings(\"%comspec%\");");
+        sb.AppendLine("    function __ps_run(cmd) {");
+        sb.AppendLine("        __ps_ws.Run(__ps_comspec + \" /c \" + cmd, 0, true);");
+        sb.AppendLine("    }");
+        sb.AppendLine("    var __ps_reason = __ps_env(\"reason\");");
+        sb.AppendLine("    var __ps_idx = __ps_env(\"TUNIDX\") || __ps_env(\"TUNDEV\");");
+        sb.AppendLine("    var __ps_ip = __ps_env(\"INTERNAL_IP4_ADDRESS\");");
+        sb.AppendLine("    var __ps_mask = __ps_env(\"INTERNAL_IP4_NETMASK\") || \"255.255.255.255\";");
+        sb.AppendLine("    var __ps_vpngw = __ps_env(\"VPNGATEWAY\");");
+        sb.AppendLine("    if (__ps_reason === \"connect\" && __ps_idx && __ps_ip) {");
+        sb.AppendLine("        if (__ps_vpngw && __ps_physGw) {");
+        sb.AppendLine("            __ps_run(\"route add \" + __ps_vpngw + \" mask 255.255.255.255 \" + __ps_physGw);");
+        sb.AppendLine("        }");
+        sb.AppendLine("        __ps_run(\"netsh interface ipv4 set address name=\\\"\" + __ps_idx + \"\\\" static \" + __ps_ip + \" \" + __ps_mask + \" store=active\");");
+        sb.AppendLine("        var __ps_mtu = __ps_env(\"INTERNAL_IP4_MTU\");");
+        sb.AppendLine("        if (__ps_mtu) {");
+        sb.AppendLine("            __ps_run(\"netsh interface ipv4 set subinterface \\\"\" + __ps_idx + \"\\\" mtu=\" + __ps_mtu + \" store=active\");");
+        sb.AppendLine("        }");
+        sb.AppendLine("        var __ps_cnt = parseInt(__ps_env(\"CISCO_SPLIT_INC\"), 10);");
+        sb.AppendLine("        if (!isNaN(__ps_cnt) && __ps_cnt > 0) {");
+        sb.AppendLine("            for (var __ps_r = 0; __ps_r < __ps_cnt; __ps_r++) {");
+        sb.AppendLine("                var __ps_ra = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_r + \"_ADDR\");");
+        sb.AppendLine("                var __ps_rm = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_r + \"_MASK\");");
+        sb.AppendLine("                var __ps_rl = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_r + \"_MASKLEN\");");
+        sb.AppendLine("                if (__ps_ra && __ps_rl) {");
+        sb.AppendLine("                    __ps_run(\"netsh interface ipv4 add route \" + __ps_ra + \"/\" + __ps_rl + \" interface=\\\"\" + __ps_idx + \"\\\" nexthop=\" + __ps_ip + \" store=active\");");
+        sb.AppendLine("                    if (__ps_rm) {");
+        sb.AppendLine("                        __ps_run(\"route add \" + __ps_ra + \" mask \" + __ps_rm + \" \" + __ps_ip + \" if \" + __ps_idx);");
+        sb.AppendLine("                    }");
+        sb.AppendLine("                }");
+        sb.AppendLine("            }");
+        sb.AppendLine("        }");
+        sb.AppendLine("        WScript.Echo(\"Route configuration done.\");");
+        sb.AppendLine("    } else if (__ps_reason === \"disconnect\" && __ps_vpngw) {");
+        sb.AppendLine("        __ps_run(\"route delete \" + __ps_vpngw + \" mask 255.255.255.255\");");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine("WScript.Quit(0);");
+        sb.AppendLine("]]></script>");
+        sb.AppendLine("</job>");
         return sb.ToString();
+    }
+
+    private static string EscapeJsString(string value)
+    {
+        return (value ?? string.Empty)
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("\"", "\\\"", StringComparison.Ordinal)
+            .Replace("\r", string.Empty, StringComparison.Ordinal)
+            .Replace("\n", string.Empty, StringComparison.Ordinal);
     }
 
     public static List<string> BuildOpenVpnArguments(VpnProfile profile, VpnRoutingPolicy policy, string? authUserPassFile = null)

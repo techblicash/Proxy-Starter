@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -112,7 +114,8 @@ public sealed class VpnController : IDisposable
             snapshot.TransientOtpCode = profile.TransientOtpCode;
 
             ValidateProfile(snapshot);
-            var policy = VpnRoutingService.BuildPolicy(snapshot);
+            var resolvedGatewayIps = await ResolveGatewayIpsAsync(snapshot, cancellationToken).ConfigureAwait(false);
+            var policy = VpnRoutingService.BuildPolicy(snapshot, resolvedGatewayIps: resolvedGatewayIps);
 
             EmitLog("INFO", $"Connecting VPN '{snapshot.Name}' ({VpnProtocols.GetDisplayName(snapshot.Protocol)}, SplitTunnel={snapshot.SplitTunnelOnly})...");
 
@@ -187,7 +190,8 @@ public sealed class VpnController : IDisposable
 
             var snapshot = updatedProfile.Clone();
             var existingAdapter = _routingState.ActivePolicy?.EffectiveAdapterName;
-            var newPolicy = VpnRoutingService.BuildPolicy(snapshot, existingAdapter);
+            var existingGatewayIps = _routingState.ActivePolicy?.ResolvedGatewayIps;
+            var newPolicy = VpnRoutingService.BuildPolicy(snapshot, existingAdapter, existingGatewayIps);
             _activeProfile = snapshot;
             _routingState.SetActivePolicy(newPolicy);
 
@@ -257,7 +261,7 @@ public sealed class VpnController : IDisposable
 
         _activeRasConnectionName = connectionName;
         var adapterName = DetectAdapterName(connectionName, profile.AdapterName);
-        var updatedPolicy = VpnRoutingService.BuildPolicy(profile, adapterName);
+        var updatedPolicy = VpnRoutingService.BuildPolicy(profile, adapterName, policy.ResolvedGatewayIps);
         _routingState.SetActivePolicy(updatedPolicy);
 
         await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
@@ -280,16 +284,18 @@ public sealed class VpnController : IDisposable
             },
             cancellationToken).ConfigureAwait(false);
 
-        string? splitScriptPath = null;
-        if (profile.SplitTunnelOnly)
+        var baseVpncScript = LocateVpncScript(Path.GetDirectoryName(executable));
+        var physicalGateway = DetectPhysicalDefaultGatewayIpv4();
+        var vpnDir = Path.Combine(AppPaths.DataDirectory, "vpn");
+        Directory.CreateDirectory(vpnDir);
+        var splitScriptPath = Path.Combine(vpnDir, $"vpnc-split-{profile.Id}.wsf");
+        var scriptContent = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(policy, baseVpncScript, physicalGateway);
+        AtomicFile.WriteAllText(splitScriptPath, scriptContent, new UTF8Encoding(false));
+        _tempSplitScriptFile = splitScriptPath;
+
+        if (!string.IsNullOrWhiteSpace(physicalGateway))
         {
-            var baseVpncScript = LocateVpncScript(Path.GetDirectoryName(executable));
-            var vpnDir = Path.Combine(AppPaths.DataDirectory, "vpn");
-            Directory.CreateDirectory(vpnDir);
-            splitScriptPath = Path.Combine(vpnDir, $"vpnc-split-{profile.Id}.cmd");
-            var scriptContent = VpnRoutingService.BuildOpenConnectSplitWrapperCmd(policy, baseVpncScript);
-            AtomicFile.WriteAllText(splitScriptPath, scriptContent, new UTF8Encoding(false));
-            _tempSplitScriptFile = splitScriptPath;
+            EmitLog("INFO", $"Detected physical LAN gateway {physicalGateway} for OpenConnect outer tunnel route.");
         }
 
         var args = VpnRoutingService.BuildOpenConnectArguments(profile, policy, splitScriptPath);
@@ -305,7 +311,7 @@ public sealed class VpnController : IDisposable
             PasswordSentOnStdin = !string.IsNullOrEmpty(password)
         };
 
-        // Apply routing policy BEFORE launching so VPN gateway bypass is ready immediately.
+        // Apply routing policy BEFORE launching so VPN gateway bypass & TUN excludes are ready immediately.
         _routingState.SetActivePolicy(policy);
         await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
 
@@ -320,8 +326,12 @@ public sealed class VpnController : IDisposable
         if (!string.IsNullOrWhiteSpace(detectedAdapter)
             && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase))
         {
-            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter));
-            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter, policy.ResolvedGatewayIps));
+            // Only sing-box binds outbounds by adapter name; avoid reloading Mihomo TUN a second time.
+            if (IsSingBoxCoreActive())
+            {
+                await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -371,8 +381,11 @@ public sealed class VpnController : IDisposable
         if (!string.IsNullOrWhiteSpace(detectedAdapter)
             && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase))
         {
-            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter));
-            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter, policy.ResolvedGatewayIps));
+            if (IsSingBoxCoreActive())
+            {
+                await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
@@ -413,7 +426,9 @@ public sealed class VpnController : IDisposable
         var stdinLock = new SemaphoreSlim(1, 1);
         var connectedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var exitedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scriptErrorTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         string? diagnosticHint = null;
+        string? scriptErrorLine = null;
 
         void RecordOutputLine(string level, string line)
         {
@@ -427,6 +442,12 @@ public sealed class VpnController : IDisposable
                 if (startupOutput.Length < 4096)
                 {
                     startupOutput.AppendLine(line);
+                }
+
+                if (scriptErrorLine is null && IsScriptFailureLine(line))
+                {
+                    scriptErrorLine = line.Trim();
+                    scriptErrorTcs.TrySetResult(true);
                 }
             }
 
@@ -590,10 +611,33 @@ public sealed class VpnController : IDisposable
 
         _vpnProcess = process;
 
-        // Wait until tunnel reports connected, exits early with an error, or startup grace period completes.
-        var graceDelayTask = Task.Delay(TimeSpan.FromSeconds(6), cancellationToken);
-        await Task.WhenAny(connectedTcs.Task, exitedTcs.Task, graceDelayTask).ConfigureAwait(false);
+        // Wait until tunnel reports configured/connected, exits early, script fails, or grace period completes.
+        var graceDelayTask = Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+        await Task.WhenAny(connectedTcs.Task, exitedTcs.Task, scriptErrorTcs.Task, graceDelayTask).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
+
+        string? capturedScriptError;
+        lock (outputLock)
+        {
+            capturedScriptError = scriptErrorLine;
+        }
+
+        if (!string.IsNullOrWhiteSpace(capturedScriptError) && !process.HasExited)
+        {
+            // Give stderr/stdout a tiny moment to flush the remaining diagnostic lines.
+            await Task.Delay(250, CancellationToken.None).ConfigureAwait(false);
+            string details;
+            lock (outputLock)
+            {
+                details = startupOutput.ToString().Trim();
+            }
+
+            var hint = !ElevationHelper.IsRunningAsAdministrator()
+                ? "VPN network route script failed (likely missing Administrator privileges). Please run Proxy Starter as Administrator."
+                : "VPN connected to the gateway, but Windows route configuration script failed so intranet traffic cannot reach the VPN tunnel.";
+
+            throw new InvalidOperationException($"{hint}\n\n{details}");
+        }
 
         if (process.HasExited)
         {
@@ -710,12 +754,22 @@ public sealed class VpnController : IDisposable
 
     private static bool IsTunnelConnectedLine(string line)
     {
-        return line.Contains("Connected as ", StringComparison.OrdinalIgnoreCase)
-            || line.Contains("Configured as ", StringComparison.OrdinalIgnoreCase)
+        // Note: intentionally do NOT match "Connected as " because OpenConnect prints it
+        // BEFORE running the Windows Wintun IP/route configuration script.
+        return line.Contains("Configured as ", StringComparison.OrdinalIgnoreCase)
             || line.Contains("CSTP connected", StringComparison.OrdinalIgnoreCase)
             || line.Contains("Established DTLS", StringComparison.OrdinalIgnoreCase)
             || line.Contains("ESP session established", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("Route configuration done", StringComparison.OrdinalIgnoreCase)
             || line.Contains("Initialization Sequence Completed", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsScriptFailureLine(string line)
+    {
+        return line.Contains("Failed to spawn script", StringComparison.OrdinalIgnoreCase)
+            || line.Contains("There is no script engine for file extension", StringComparison.OrdinalIgnoreCase)
+            || (line.Contains("Script ", StringComparison.OrdinalIgnoreCase)
+                && line.Contains("returned error", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsLikelyPrivilegeFailure(string output)
@@ -966,6 +1020,102 @@ public sealed class VpnController : IDisposable
         return candidates.FirstOrDefault(File.Exists);
     }
 
+    private bool IsSingBoxCoreActive()
+    {
+        return string.Equals(
+            ProxyCoreAdapterFactory.NormalizeCoreType(_settingsStore.Settings.CoreType),
+            "sing-box",
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task<IReadOnlyList<string>> ResolveGatewayIpsAsync(VpnProfile profile, CancellationToken cancellationToken)
+    {
+        var policy = VpnRoutingService.BuildPolicy(profile);
+        if (string.IsNullOrWhiteSpace(policy.GatewayHost) || policy.IsGatewayIp)
+        {
+            return Array.Empty<string>();
+        }
+
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(2));
+            var addresses = await Dns.GetHostAddressesAsync(policy.GatewayHost, cts.Token).ConfigureAwait(false);
+            return addresses
+                .Where(addr => addr.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
+                .Select(addr => addr.ToString())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
+    }
+
+    private static string? DetectPhysicalDefaultGatewayIpv4()
+    {
+        try
+        {
+            var interfaces = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic => nic.OperationalStatus == OperationalStatus.Up
+                    && nic.NetworkInterfaceType is not NetworkInterfaceType.Loopback
+                    && nic.NetworkInterfaceType is not NetworkInterfaceType.Tunnel
+                    && !IsVirtualOrTunnelAdapter(nic))
+                .ToList();
+
+            foreach (var nic in interfaces)
+            {
+                var props = nic.GetIPProperties();
+                var gw = props.GatewayAddresses
+                    .Select(g => g.Address)
+                    .FirstOrDefault(addr => addr.AddressFamily == AddressFamily.InterNetwork
+                        && !IPAddress.Any.Equals(addr)
+                        && !IPAddress.Loopback.Equals(addr));
+                if (gw is not null)
+                {
+                    return gw.ToString();
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static bool IsProxyCoreAdapter(NetworkInterface nic)
+    {
+        var text = $"{nic.Name} {nic.Description}";
+        return text.Contains("Mihomo", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("sing-box", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("singbox", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Clash", StringComparison.OrdinalIgnoreCase)
+            || nic.Name.Equals("Meta", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsVirtualOrTunnelAdapter(NetworkInterface nic)
+    {
+        if (IsProxyCoreAdapter(nic))
+        {
+            return true;
+        }
+
+        var text = $"{nic.Name} {nic.Description}";
+        return text.Contains("Wintun", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("TAP-Windows", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("OpenConnect", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("OpenVPN", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("WireGuard", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Tailscale", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Virtual", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("vEthernet", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("VMware", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static string DetectAdapterName(string primaryKeyword, string? configuredName, params string[] fallbackKeywords)
     {
         if (!string.IsNullOrWhiteSpace(configuredName))
@@ -976,7 +1126,7 @@ public sealed class VpnController : IDisposable
         try
         {
             var interfaces = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(nic => nic.OperationalStatus == OperationalStatus.Up)
+                .Where(nic => nic.OperationalStatus == OperationalStatus.Up && !IsProxyCoreAdapter(nic))
                 .ToList();
 
             var exact = interfaces.FirstOrDefault(nic =>
