@@ -460,7 +460,7 @@ public partial class MainWindow : FluentWindow
         var cursorX = cursor.X / scale;
         var cursorY = cursor.Y / scale;
 
-        var menuWindow = new Views.TrayMenuWindow(_viewModel, _coreController, _dialogService, _settingsStore, _proxyCatalogStore)
+        var menuWindow = new Views.TrayMenuWindow(_viewModel, _coreController, _dialogService, _settingsStore, _proxyCatalogStore, _localizationService)
         {
             Topmost = true,
             ShowInTaskbar = false,

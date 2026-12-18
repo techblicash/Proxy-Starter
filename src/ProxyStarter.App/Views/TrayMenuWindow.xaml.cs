@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Linq;
 using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
 using ProxyStarter.App.Models;
 using ProxyStarter.App.Services;
 using ProxyStarter.App.ViewModels;
@@ -18,6 +21,7 @@ public partial class TrayMenuWindow : FluentWindow
     private readonly IDialogService _dialogService;
     private readonly AppSettingsStore _settingsStore;
     private readonly ProxyCatalogStore _proxyCatalogStore;
+    private readonly LocalizationService _localizationService;
 
     private readonly List<ProxyNode> _allNodes = new();
     private readonly ObservableCollection<ProxyNode> _filteredNodes = new();
@@ -29,27 +33,47 @@ public partial class TrayMenuWindow : FluentWindow
         CoreController coreController,
         IDialogService dialogService,
         AppSettingsStore settingsStore,
-        ProxyCatalogStore proxyCatalogStore)
+        ProxyCatalogStore proxyCatalogStore,
+        LocalizationService localizationService)
     {
         _viewModel = viewModel;
         _coreController = coreController;
         _dialogService = dialogService;
         _settingsStore = settingsStore;
         _proxyCatalogStore = proxyCatalogStore;
+        _localizationService = localizationService;
 
         InitializeComponent();
         DataContext = _viewModel;
         NodesList.ItemsSource = _filteredNodes;
 
+        _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+
         Loaded += (_, _) =>
         {
             ApplicationThemeManager.Apply(this);
             UpdateModeButtons();
+            UpdateVpnControls();
             LoadNodes();
+        };
+
+        Closed += (_, _) =>
+        {
+            _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         };
 
         Deactivated += (_, _) => Close();
         PreviewKeyDown += OnPreviewKeyDown;
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(MainWindowViewModel.IsVpnConnected)
+            or nameof(MainWindowViewModel.IsVpnBusy)
+            or nameof(MainWindowViewModel.SelectedTrayVpnProfileId))
+        {
+            Dispatcher.BeginInvoke(UpdateVpnControls);
+        }
     }
 
     private void OnPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
@@ -76,6 +100,28 @@ public partial class TrayMenuWindow : FluentWindow
         Close();
     }
 
+    private void OnVpnSwitchClicked(object sender, RoutedEventArgs e)
+    {
+        if (_viewModel.ToggleVpnCommand.CanExecute(null))
+        {
+            _viewModel.ToggleVpnCommand.Execute(null);
+        }
+
+        UpdateVpnControls();
+    }
+
+    private void OnCycleVpnProfileClicked(object sender, RoutedEventArgs e)
+    {
+        _viewModel.CycleTrayVpnProfile();
+        UpdateVpnControls();
+    }
+
+    private void OnVpnInfoClicked(object sender, MouseButtonEventArgs e)
+    {
+        _viewModel.OpenVpnPageCommand.Execute(null);
+        Close();
+    }
+
     private void OnExitClicked(object sender, RoutedEventArgs e)
     {
         _viewModel.ExitCommand.Execute(null);
@@ -84,6 +130,7 @@ public partial class TrayMenuWindow : FluentWindow
 
     private void OnRefreshNodesClicked(object sender, RoutedEventArgs e)
     {
+        UpdateVpnControls();
         LoadNodes();
     }
 
@@ -107,6 +154,55 @@ public partial class TrayMenuWindow : FluentWindow
         finally
         {
             Close();
+        }
+    }
+
+    private void UpdateVpnControls()
+    {
+        var vpnLabel = _localizationService.GetString("Text_Vpn", "VPN");
+        var profiles = _viewModel.GetVpnProfiles();
+        var activeOrSelected = _viewModel.ResolveTrayVpnProfile();
+        var isConnected = _viewModel.IsVpnConnected;
+        var isBusy = _viewModel.IsVpnBusy;
+
+        if (activeOrSelected is null)
+        {
+            VpnTitleText.Text = vpnLabel;
+            VpnSubtitleText.Text = _localizationService.GetString("Text_TrayVpnNoProfile", "No VPN profile (click to add)");
+            VpnToggleSwitch.IsChecked = false;
+            VpnToggleSwitch.IsEnabled = false;
+            VpnCycleProfileButton.Visibility = Visibility.Collapsed;
+            VpnStatusIcon.ClearValue(ForegroundProperty);
+            return;
+        }
+
+        VpnTitleText.Text = $"{vpnLabel} · {activeOrSelected.Name}";
+        if (isBusy)
+        {
+            VpnSubtitleText.Text = isConnected
+                ? _localizationService.GetString("Text_VpnDisconnecting", "Disconnecting...")
+                : _localizationService.GetString("Text_VpnConnecting", "Connecting...");
+        }
+        else
+        {
+            VpnSubtitleText.Text = isConnected
+                ? _localizationService.GetString("Text_VpnStatusConnected", "Connected")
+                : _localizationService.GetString("Text_VpnStatusDisconnected", "Disconnected");
+        }
+
+        VpnToggleSwitch.IsChecked = isBusy ? !isConnected : isConnected;
+        VpnToggleSwitch.IsEnabled = !isBusy;
+        VpnCycleProfileButton.Visibility = !isConnected && !isBusy && profiles.Count > 1
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        if (isConnected && TryFindResource("AccentFillColorDefaultBrush") is System.Windows.Media.Brush accentBrush)
+        {
+            VpnStatusIcon.Foreground = accentBrush;
+        }
+        else
+        {
+            VpnStatusIcon.ClearValue(ForegroundProperty);
         }
     }
 

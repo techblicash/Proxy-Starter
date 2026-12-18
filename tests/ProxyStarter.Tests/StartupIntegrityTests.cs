@@ -102,6 +102,14 @@ public sealed class StartupIntegrityTests
             Assert.NotNull(services.GetRequiredService<ProxyStarter.App.Views.DashboardPage>());
             Assert.NotNull(services.GetRequiredService<ProxyStarter.App.Views.VpnPage>());
             Assert.NotNull(services.GetRequiredService<MainWindow>());
+            var trayMenu = new ProxyStarter.App.Views.TrayMenuWindow(
+                services.GetRequiredService<MainWindowViewModel>(),
+                services.GetRequiredService<CoreController>(),
+                services.GetRequiredService<IDialogService>(),
+                services.GetRequiredService<AppSettingsStore>(),
+                services.GetRequiredService<ProxyCatalogStore>(),
+                services.GetRequiredService<LocalizationService>());
+            Assert.NotNull(trayMenu);
         });
     }
 

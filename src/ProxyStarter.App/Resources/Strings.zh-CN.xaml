@@ -273,4 +273,8 @@
     <sys:String x:Key="Text_VpnCoreDownloadedBody">已自动下载并配置 VPN 客户端核心：&#10;{0}</sys:String>
     <sys:String x:Key="Text_VpnCoreDetectedBody">已检测到本机已安装的 VPN 客户端核心：&#10;{0}</sys:String>
     <sys:String x:Key="Error_VpnImport_Body">无法解析所选的 WireGuard 配置文件。</sys:String>
+    <sys:String x:Key="Text_VpnConnecting">连接中...</sys:String>
+    <sys:String x:Key="Text_VpnDisconnecting">断开中...</sys:String>
+    <sys:String x:Key="Text_TrayVpnNoProfile">未配置 VPN（点击前往添加）</sys:String>
+    <sys:String x:Key="Text_TrayVpnSwitchProfile">切换 VPN 配置</sys:String>
 </ResourceDictionary>

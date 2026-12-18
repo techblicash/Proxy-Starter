@@ -273,4 +273,8 @@
     <sys:String x:Key="Text_VpnCoreDownloadedBody">VPN client core was automatically downloaded and configured:&#10;{0}</sys:String>
     <sys:String x:Key="Text_VpnCoreDetectedBody">Detected installed VPN client core:&#10;{0}</sys:String>
     <sys:String x:Key="Error_VpnImport_Body">Could not parse the selected WireGuard configuration file.</sys:String>
+    <sys:String x:Key="Text_VpnConnecting">Connecting...</sys:String>
+    <sys:String x:Key="Text_VpnDisconnecting">Disconnecting...</sys:String>
+    <sys:String x:Key="Text_TrayVpnNoProfile">No VPN profile (click to add)</sys:String>
+    <sys:String x:Key="Text_TrayVpnSwitchProfile">Switch VPN profile</sys:String>
 </ResourceDictionary>

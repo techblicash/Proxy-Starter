@@ -1,10 +1,14 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using ProxyStarter.App.Helpers;
+using ProxyStarter.App.Models;
 using ProxyStarter.App.Services;
+using Wpf.Ui;
 
 namespace ProxyStarter.App.ViewModels;
 
@@ -12,7 +16,9 @@ public partial class MainWindowViewModel : ObservableObject
 {
     private readonly CoreController _coreController;
     private readonly VpnController? _vpnController;
+    private readonly VpnStore? _vpnStore;
     private readonly IWindowService _windowService;
+    private readonly INavigationService? _navigationService;
     private readonly LocalizationService _localizationService;
     private readonly AppSettingsStore _settingsStore;
     private readonly IDialogService _dialogService;
@@ -23,6 +29,15 @@ public partial class MainWindowViewModel : ObservableObject
     [ObservableProperty]
     private string _coreToggleLabel = "Start Core";
 
+    [ObservableProperty]
+    private bool _isVpnConnected;
+
+    [ObservableProperty]
+    private bool _isVpnBusy;
+
+    [ObservableProperty]
+    private string? _selectedTrayVpnProfileId;
+
     public bool IsExitRequested { get; private set; }
 
     public MainWindowViewModel(
@@ -31,15 +46,21 @@ public partial class MainWindowViewModel : ObservableObject
         LocalizationService localizationService,
         AppSettingsStore settingsStore,
         IDialogService dialogService,
-        VpnController? vpnController = null)
+        VpnController? vpnController = null,
+        VpnStore? vpnStore = null,
+        INavigationService? navigationService = null)
     {
         _coreController = coreController;
         _vpnController = vpnController;
+        _vpnStore = vpnStore;
         _windowService = windowService;
+        _navigationService = navigationService;
         _localizationService = localizationService;
         _settingsStore = settingsStore;
         _dialogService = dialogService;
         _isCoreRunning = _coreController.IsRunning;
+        _isVpnConnected = _vpnController?.IsConnected ?? false;
+        _selectedTrayVpnProfileId = _vpnController?.ActiveProfile?.Id;
         UpdateCoreLabel();
 
         _localizationService.LanguageChanged += (_, _) => Dispatch(UpdateCoreLabel);
@@ -52,12 +73,142 @@ public partial class MainWindowViewModel : ObservableObject
                 UpdateCoreLabel();
             });
         };
+
+        if (_vpnController is not null)
+        {
+            _vpnController.ConnectionChanged += (_, activeProfile) =>
+            {
+                Dispatch(() =>
+                {
+                    IsVpnConnected = activeProfile is not null;
+                    if (activeProfile is not null)
+                    {
+                        SelectedTrayVpnProfileId = activeProfile.Id;
+                    }
+                });
+            };
+        }
+    }
+
+    public IReadOnlyList<VpnProfile> GetVpnProfiles()
+    {
+        return (IReadOnlyList<VpnProfile>?)_vpnStore?.Load() ?? Array.Empty<VpnProfile>();
+    }
+
+    public VpnProfile? ResolveTrayVpnProfile()
+    {
+        if (_vpnController?.ActiveProfile is { } active)
+        {
+            return active;
+        }
+
+        var profiles = GetVpnProfiles();
+        if (profiles.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(SelectedTrayVpnProfileId))
+        {
+            var matched = profiles.FirstOrDefault(p =>
+                string.Equals(p.Id, SelectedTrayVpnProfileId, StringComparison.OrdinalIgnoreCase));
+            if (matched is not null)
+            {
+                return matched;
+            }
+        }
+
+        return profiles[0];
+    }
+
+    public VpnProfile? CycleTrayVpnProfile()
+    {
+        var profiles = GetVpnProfiles();
+        if (profiles.Count <= 1 || IsVpnConnected || IsVpnBusy)
+        {
+            return ResolveTrayVpnProfile();
+        }
+
+        var current = ResolveTrayVpnProfile();
+        var currentIndex = current is null
+            ? -1
+            : profiles.ToList().FindIndex(p => string.Equals(p.Id, current.Id, StringComparison.OrdinalIgnoreCase));
+        var next = profiles[(currentIndex + 1) % profiles.Count];
+        SelectedTrayVpnProfileId = next.Id;
+        return next;
     }
 
     [RelayCommand]
     private void ShowWindow()
     {
         _windowService.ShowMainWindow();
+    }
+
+    [RelayCommand]
+    private void OpenVpnPage()
+    {
+        _windowService.ShowMainWindow();
+        try
+        {
+            _navigationService?.Navigate(typeof(Views.VpnPage));
+        }
+        catch
+        {
+        }
+    }
+
+    [RelayCommand]
+    private async Task ToggleVpnAsync()
+    {
+        if (_vpnController is null || IsVpnBusy)
+        {
+            return;
+        }
+
+        if (_vpnController.IsConnected)
+        {
+            IsVpnBusy = true;
+            try
+            {
+                await _vpnController.DisconnectAsync();
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.Log(ex, "MainWindowViewModel: Disconnect VPN from tray");
+                await _dialogService.ShowErrorAsync(DialogError.VpnOperation, ex.Message);
+            }
+            finally
+            {
+                IsVpnBusy = false;
+                IsVpnConnected = _vpnController.IsConnected;
+            }
+
+            return;
+        }
+
+        var target = ResolveTrayVpnProfile();
+        if (target is null)
+        {
+            OpenVpnPage();
+            return;
+        }
+
+        SelectedTrayVpnProfileId = target.Id;
+        IsVpnBusy = true;
+        try
+        {
+            await _vpnController.ConnectAsync(target);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "MainWindowViewModel: Connect VPN from tray");
+            await _dialogService.ShowErrorAsync(DialogError.VpnOperation, ex.Message);
+        }
+        finally
+        {
+            IsVpnBusy = false;
+            IsVpnConnected = _vpnController.IsConnected;
+        }
     }
 
     [RelayCommand]
