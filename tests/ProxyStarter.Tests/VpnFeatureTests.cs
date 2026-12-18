@@ -134,9 +134,23 @@ public sealed class VpnFeatureTests
         Assert.DoesNotContain("+.tongji.edu.cn", fakeIpFilter);
 
         var nsPolicy = Assert.IsType<Dictionary<string, object>>(dns["nameserver-policy"]);
-        Assert.Equal(new[] { "202.120.160.1#VPN", "202.120.160.2#VPN" }, Assert.IsType<string[]>(nsPolicy["+.tongji.edu.cn"]));
+        Assert.Equal(
+            new[] { "udp://202.120.160.1:53#VPN", "udp://202.120.160.2:53#VPN" },
+            Assert.IsType<string[]>(nsPolicy["+.tongji.edu.cn"]));
         // Gateway hostname under *.tongji.edu.cn stays on direct upstream DNS to prevent loop.
         Assert.Equal("223.5.5.5", nsPolicy["vpn.tongji.edu.cn"]);
+
+        var nrptScript = VpnRoutingService.BuildWindowsNrptSyncScript(policy);
+        Assert.Contains("Remove-DnsClientNrptRule -Force", nrptScript);
+        Assert.Contains("Add-DnsClientNrptRule -Namespace 'vpn.tongji.edu.cn' -NameServers @('223.5.5.5','119.29.29.29')", nrptScript);
+        Assert.Contains("Add-DnsClientNrptRule -Namespace '.tongji.edu.cn' -NameServers @('202.120.160.1','202.120.160.2')", nrptScript);
+        Assert.Contains("Add-DnsClientNrptRule -Namespace 'tongji.edu.cn' -NameServers @('202.120.160.1','202.120.160.2')", nrptScript);
+        Assert.Contains("Clear-DnsClientCache", nrptScript);
+
+        var nrptCleanup = VpnRoutingService.BuildWindowsNrptSyncScript(null);
+        Assert.Contains("Remove-DnsClientNrptRule -Force", nrptCleanup);
+        Assert.DoesNotContain("Add-DnsClientNrptRule", nrptCleanup);
+        Assert.Contains("Clear-DnsClientCache", nrptCleanup);
 
         var sniffer = VpnRoutingService.BuildMihomoSnifferConfig(policy);
         Assert.Equal(true, sniffer["enable"]);
@@ -281,6 +295,8 @@ public sealed class VpnFeatureTests
         Assert.Contains("__ps_env(\"INTERNAL_IP4_DNS\") = \"\"", wrapper);
         Assert.Contains("CISCO_SPLIT_INC", wrapper);
         Assert.Contains("PROXYSTARTER_VPN_META:", wrapper);
+        Assert.Contains("PROXYSTARTER_VPN_READY", wrapper);
+        Assert.Contains("__ps_parsePushedDns", wrapper);
         Assert.Contains("metric=9000", wrapper);
         Assert.Contains("delete route 0.0.0.0/0", wrapper);
         Assert.Contains("__ps_quitSentinel", wrapper);
@@ -317,8 +333,10 @@ public sealed class VpnFeatureTests
                 var stdErr = proc.StandardError.ReadToEnd();
                 proc.WaitForExit(10_000);
                 Assert.True(proc.ExitCode == 0, $"cscript failed (exit {proc.ExitCode}): {stdErr}\n{stdOut}");
-                Assert.Contains("PROXYSTARTER_VPN_META:IFNAME=OpenConnect|IFIDX=|IP4=10.0.0.5|DNS4=202.120.160.1", stdOut);
-                Assert.Contains("MOCK_VPNC_DONE", stdOut);
+                var metaIdx = stdOut.IndexOf("PROXYSTARTER_VPN_META:IFNAME=OpenConnect|IFIDX=|IP4=10.0.0.5|DNS4=202.120.160.1", StringComparison.Ordinal);
+                var mockIdx = stdOut.IndexOf("MOCK_VPNC_DONE", StringComparison.Ordinal);
+                var readyIdx = stdOut.IndexOf("PROXYSTARTER_VPN_READY", StringComparison.Ordinal);
+                Assert.True(metaIdx >= 0 && mockIdx > metaIdx && readyIdx > mockIdx, $"Unexpected WSF output order:\n{stdOut}");
             }
             finally
             {

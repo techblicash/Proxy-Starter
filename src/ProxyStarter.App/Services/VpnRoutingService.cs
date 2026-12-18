@@ -448,8 +448,8 @@ public static class VpnRoutingService
         if (IPAddress.TryParse(trimmed, out var ip))
         {
             return ip.AddressFamily == AddressFamily.InterNetworkV6
-                ? $"udp://[{ip}]#{outboundName}"
-                : $"{ip}#{outboundName}";
+                ? $"udp://[{ip}]:53#{outboundName}"
+                : $"udp://{ip}:53#{outboundName}";
         }
 
         return $"{trimmed}#{outboundName}";
@@ -1071,6 +1071,8 @@ public static class VpnRoutingService
     }
 
     public const string OpenConnectRuntimeMetaPrefix = "PROXYSTARTER_VPN_META:";
+    public const string OpenConnectRuntimeReadyMarker = "PROXYSTARTER_VPN_READY";
+    public const string WindowsNrptComment = "ProxyStarter-VPN";
 
     /// <summary>
     /// Parses the structured runtime metadata line emitted by <see cref="BuildOpenConnectSplitWrapperWsf"/>:
@@ -1353,6 +1355,18 @@ public static class VpnRoutingService
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("var __ps_routeIf = __ps_tunidx || __ps_tundev;");
+        sb.AppendLine("var __ps_publicDns = { \"0.0.0.0\": 1, \"8.8.8.8\": 1, \"8.8.4.4\": 1, \"1.1.1.1\": 1, \"1.0.0.1\": 1, \"223.5.5.5\": 1, \"223.6.6.6\": 1, \"119.29.29.29\": 1, \"114.114.114.114\": 1 };");
+        sb.AppendLine("function __ps_parsePushedDns() {");
+        sb.AppendLine("    var out = [];");
+        sb.AppendLine("    if (!__ps_pushedDns4) { return out; }");
+        sb.AppendLine("    var parts = __ps_pushedDns4.split(/[\\s,;]+/);");
+        sb.AppendLine("    for (var i = 0; i < parts.length; i++) {");
+        sb.AppendLine("        var ip = parts[i];");
+        sb.AppendLine("        if (!ip || __ps_publicDns[ip] || ip.indexOf(\"127.\") === 0) { continue; }");
+        sb.AppendLine("        if (/^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$/.test(ip)) { out.push(ip); }");
+        sb.AppendLine("    }");
+        sb.AppendLine("    return out;");
+        sb.AppendLine("}");
         sb.AppendLine("if (__ps_splitOnly && (__ps_reason === \"connect\" || __ps_reason === \"reconnect\") && __ps_routeIf) {");
         sb.AppendLine("    var __ps_rc = __ps_run(\"netsh interface ipv4 add route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=0.0.0.0 metric=9000 store=active\");");
         sb.AppendLine("    if (__ps_rc !== 0 && __ps_ip4) {");
@@ -1361,13 +1375,126 @@ public static class VpnRoutingService
         sb.AppendLine("            __ps_run(\"route add 0.0.0.0 mask 0.0.0.0 \" + __ps_ip4 + \" metric 9000 if \" + __ps_routeIf);");
         sb.AppendLine("        }");
         sb.AppendLine("    }");
+        sb.AppendLine("    var __ps_dnsList = __ps_parsePushedDns();");
+        sb.AppendLine("    for (var __ps_d = 0; __ps_d < __ps_dnsList.length; __ps_d++) {");
+        sb.AppendLine("        var __ps_dip = __ps_dnsList[__ps_d];");
+        sb.AppendLine("        var __ps_drc = __ps_run(\"netsh interface ipv4 add route \" + __ps_dip + \"/32 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=0.0.0.0 store=active\");");
+        sb.AppendLine("        if (__ps_drc !== 0 && __ps_ip4) {");
+        sb.AppendLine("            __ps_drc = __ps_run(\"netsh interface ipv4 add route \" + __ps_dip + \"/32 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=\" + __ps_ip4 + \" store=active\");");
+        sb.AppendLine("            if (__ps_drc !== 0) {");
+        sb.AppendLine("                __ps_run(\"route add \" + __ps_dip + \" mask 255.255.255.255 \" + __ps_ip4 + \" if \" + __ps_routeIf);");
+        sb.AppendLine("            }");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
         sb.AppendLine("} else if (__ps_splitOnly && __ps_reason === \"disconnect\" && __ps_routeIf) {");
         sb.AppendLine("    __ps_run(\"netsh interface ipv4 delete route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" store=active\");");
+        sb.AppendLine("    var __ps_dnsDel = __ps_parsePushedDns();");
+        sb.AppendLine("    for (var __ps_dd = 0; __ps_dd < __ps_dnsDel.length; __ps_dd++) {");
+        sb.AppendLine("        __ps_run(\"netsh interface ipv4 delete route \" + __ps_dnsDel[__ps_dd] + \"/32 interface=\\\"\" + __ps_routeIf + \"\\\" store=active\");");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine("if (__ps_reason === \"connect\" || __ps_reason === \"reconnect\") {");
+        sb.AppendLine($"    WScript.Echo(\"{OpenConnectRuntimeReadyMarker}\");");
         sb.AppendLine("}");
         sb.AppendLine("WScript.Quit(0);");
         sb.AppendLine("]]></script>");
         sb.AppendLine("</job>");
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Builds an idempotent PowerShell script that synchronizes Windows NRPT (Name Resolution Policy Table)
+    /// split-DNS rules for OS-adapter VPN domains so both browsers and native Windows applications resolve
+    /// internal-only VPN domains (e.g. <c>phyvr.tongji.edu.cn</c>) via the VPN DNS without hijacking global DNS.
+    /// Passing <c>null</c> removes all Proxy Starter NRPT rules and flushes the Windows DNS cache.
+    /// </summary>
+    public static string BuildWindowsNrptSyncScript(VpnRoutingPolicy? policy)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
+        sb.AppendLine($"Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq {EscapePowerShellSingleQuoted(WindowsNrptComment)} }} | Remove-DnsClientNrptRule -Force | Out-Null");
+
+        if (policy is { UsesOsAdapter: true }
+            && policy.DnsServers.Count > 0
+            && (policy.ExactDomains.Count > 0 || policy.DomainSuffixes.Count > 0))
+        {
+            var dnsIps = ExtractDnsServerIps(policy.DnsServers);
+            if (dnsIps.Count > 0)
+            {
+                var dnsArrayLiteral = "@(" + string.Join(",", dnsIps.Select(EscapePowerShellSingleQuoted)) + ")";
+                var addedNamespaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                void AddNrptRule(string ns, string serversLiteral)
+                {
+                    if (!string.IsNullOrWhiteSpace(ns) && addedNamespaces.Add(ns))
+                    {
+                        sb.AppendLine(
+                            $"Add-DnsClientNrptRule -Namespace {EscapePowerShellSingleQuoted(ns)} -NameServers {serversLiteral} -Comment {EscapePowerShellSingleQuoted(WindowsNrptComment)} | Out-Null");
+                    }
+                }
+
+                // Keep VPN gateway hostname itself on direct public DNS if it falls under a configured VPN suffix.
+                if (!policy.IsGatewayIp
+                    && !string.IsNullOrWhiteSpace(policy.GatewayHost)
+                    && IsHostMatchedByVpnDomainRules(policy.GatewayHost, policy))
+                {
+                    AddNrptRule(policy.GatewayHost, "@('223.5.5.5','119.29.29.29')");
+                }
+
+                foreach (var exact in policy.ExactDomains)
+                {
+                    AddNrptRule(exact, dnsArrayLiteral);
+                }
+
+                foreach (var suffix in policy.DomainSuffixes)
+                {
+                    AddNrptRule($".{suffix}", dnsArrayLiteral);
+                    AddNrptRule(suffix, dnsArrayLiteral);
+                }
+            }
+        }
+
+        sb.AppendLine("Clear-DnsClientCache | Out-Null");
+        return sb.ToString();
+    }
+
+    private static List<string> ExtractDnsServerIps(IReadOnlyList<string> rawServers)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in rawServers)
+        {
+            var candidate = raw.Trim();
+            var hashIndex = candidate.IndexOf('#');
+            if (hashIndex >= 0)
+            {
+                candidate = candidate[..hashIndex].Trim();
+            }
+
+            if (IPAddress.TryParse(candidate, out var directIp))
+            {
+                var text = directIp.ToString();
+                if (seen.Add(text))
+                {
+                    result.Add(text);
+                }
+
+                continue;
+            }
+
+            if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri)
+                && IPAddress.TryParse(uri.Host.Trim('[', ']'), out var uriIp))
+            {
+                var text = uriIp.ToString();
+                if (seen.Add(text))
+                {
+                    result.Add(text);
+                }
+            }
+        }
+
+        return result;
     }
 
     private static string EscapeJsString(string value)
