@@ -191,7 +191,8 @@ public sealed class VpnController : IDisposable
             var snapshot = updatedProfile.Clone();
             var existingAdapter = _routingState.ActivePolicy?.EffectiveAdapterName;
             var existingGatewayIps = _routingState.ActivePolicy?.ResolvedGatewayIps;
-            var newPolicy = VpnRoutingService.BuildPolicy(snapshot, existingAdapter, existingGatewayIps);
+            var existingPushedDns = _routingState.ActivePolicy?.PushedDnsServers;
+            var newPolicy = VpnRoutingService.BuildPolicy(snapshot, existingAdapter, existingGatewayIps, existingPushedDns);
             _activeProfile = snapshot;
             _routingState.SetActivePolicy(newPolicy);
 
@@ -315,23 +316,39 @@ public sealed class VpnController : IDisposable
         _routingState.SetActivePolicy(policy);
         await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
 
-        await StartManagedVpnProcessAsync(
+        var runtimeMeta = await StartManagedVpnProcessAsync(
             executable,
             args,
             stdinLines,
             promptText => VpnRoutingService.EvaluateOpenConnectPrompt(promptText, profile, promptState),
             cancellationToken).ConfigureAwait(false);
 
-        var detectedAdapter = DetectAdapterName("OpenConnect", profile.AdapterName, "Wintun", "TAP-Windows");
-        if (!string.IsNullOrWhiteSpace(detectedAdapter)
-            && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase))
+        var detectedAdapter = !string.IsNullOrWhiteSpace(profile.AdapterName)
+            ? profile.AdapterName.Trim()
+            : ResolveAdapterNameFromMetadata(runtimeMeta);
+        if (string.IsNullOrWhiteSpace(detectedAdapter))
         {
-            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter, policy.ResolvedGatewayIps));
-            // Only sing-box binds outbounds by adapter name; avoid reloading Mihomo TUN a second time.
-            if (IsSingBoxCoreActive())
-            {
-                await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
-            }
+            detectedAdapter = DetectAdapterName("OpenConnect", profile.AdapterName, "Wintun", "TAP-Windows");
+        }
+
+        var adapterChanged = !string.IsNullOrWhiteSpace(detectedAdapter)
+            && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase);
+        var hasPushedDns = runtimeMeta.Dns4.Count > 0;
+
+        if (adapterChanged || hasPushedDns)
+        {
+            var finalPolicy = VpnRoutingService.BuildPolicy(
+                profile,
+                detectedAdapter,
+                policy.ResolvedGatewayIps,
+                runtimeMeta.Dns4);
+            _routingState.SetActivePolicy(finalPolicy);
+
+            var dnsDesc = finalPolicy.DnsServers.Count > 0
+                ? string.Join(", ", finalPolicy.DnsServers)
+                : "system";
+            EmitLog("INFO", $"Bound VPN interface '{finalPolicy.EffectiveAdapterName}' for split-tunnel domain routing (DNS: {dnsDesc}).");
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -381,15 +398,22 @@ public sealed class VpnController : IDisposable
         if (!string.IsNullOrWhiteSpace(detectedAdapter)
             && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase))
         {
-            _routingState.SetActivePolicy(VpnRoutingService.BuildPolicy(profile, detectedAdapter, policy.ResolvedGatewayIps));
-            if (IsSingBoxCoreActive())
-            {
-                await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
-            }
+            var finalPolicy = VpnRoutingService.BuildPolicy(profile, detectedAdapter, policy.ResolvedGatewayIps);
+            _routingState.SetActivePolicy(finalPolicy);
+            EmitLog("INFO", $"Bound OpenVPN interface '{finalPolicy.EffectiveAdapterName}' for split-tunnel domain routing.");
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private async Task StartManagedVpnProcessAsync(
+    private sealed class VpnRuntimeMetadata
+    {
+        public string? IfName { get; set; }
+        public int? IfIndex { get; set; }
+        public string? Ip4 { get; set; }
+        public IReadOnlyList<string> Dns4 { get; set; } = Array.Empty<string>();
+    }
+
+    private async Task<VpnRuntimeMetadata> StartManagedVpnProcessAsync(
         string executablePath,
         IReadOnlyList<string> arguments,
         IReadOnlyList<string> stdinLines,
@@ -427,6 +451,7 @@ public sealed class VpnController : IDisposable
         var connectedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var exitedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var scriptErrorTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtimeMeta = new VpnRuntimeMetadata();
         string? diagnosticHint = null;
         string? scriptErrorLine = null;
 
@@ -434,6 +459,42 @@ public sealed class VpnController : IDisposable
         {
             if (string.IsNullOrWhiteSpace(line))
             {
+                return;
+            }
+
+            if (VpnRoutingService.TryParseOpenConnectRuntimeMeta(
+                    line,
+                    out var metaIfName,
+                    out var metaIfIndex,
+                    out var metaIp4,
+                    out var metaDns4))
+            {
+                lock (outputLock)
+                {
+                    if (!string.IsNullOrWhiteSpace(metaIfName))
+                    {
+                        runtimeMeta.IfName = metaIfName;
+                    }
+
+                    if (metaIfIndex.HasValue)
+                    {
+                        runtimeMeta.IfIndex = metaIfIndex;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(metaIp4))
+                    {
+                        runtimeMeta.Ip4 = metaIp4;
+                    }
+
+                    if (metaDns4.Count > 0)
+                    {
+                        runtimeMeta.Dns4 = metaDns4;
+                    }
+                }
+
+                EmitLog(
+                    "INFO",
+                    $"VPN tunnel interface detected: adapter='{metaIfName ?? "?"}', ifIndex={metaIfIndex?.ToString() ?? "?"}, ip={metaIp4 ?? "?"}, dns=[{string.Join(", ", metaDns4)}]");
                 return;
             }
 
@@ -682,6 +743,17 @@ public sealed class VpnController : IDisposable
             }
 
             throw new InvalidOperationException(sb.ToString().Trim());
+        }
+
+        lock (outputLock)
+        {
+            return new VpnRuntimeMetadata
+            {
+                IfName = runtimeMeta.IfName,
+                IfIndex = runtimeMeta.IfIndex,
+                Ip4 = runtimeMeta.Ip4,
+                Dns4 = runtimeMeta.Dns4.ToArray()
+            };
         }
     }
 
@@ -1020,12 +1092,53 @@ public sealed class VpnController : IDisposable
         return candidates.FirstOrDefault(File.Exists);
     }
 
-    private bool IsSingBoxCoreActive()
+    private static string ResolveAdapterNameFromMetadata(VpnRuntimeMetadata meta)
     {
-        return string.Equals(
-            ProxyCoreAdapterFactory.NormalizeCoreType(_settingsStore.Settings.CoreType),
-            "sing-box",
-            StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            var interfaces = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic => !IsProxyCoreAdapter(nic))
+                .ToList();
+
+            if (meta.IfIndex.HasValue)
+            {
+                foreach (var nic in interfaces)
+                {
+                    try
+                    {
+                        if (nic.GetIPProperties().GetIPv4Properties()?.Index == meta.IfIndex.Value)
+                        {
+                            return nic.Name;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(meta.Ip4) && IPAddress.TryParse(meta.Ip4, out var targetIp))
+            {
+                foreach (var nic in interfaces)
+                {
+                    try
+                    {
+                        if (nic.GetIPProperties().UnicastAddresses.Any(u => targetIp.Equals(u.Address)))
+                        {
+                            return nic.Name;
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return meta.IfName?.Trim() ?? string.Empty;
     }
 
     private static async Task<IReadOnlyList<string>> ResolveGatewayIpsAsync(VpnProfile profile, CancellationToken cancellationToken)

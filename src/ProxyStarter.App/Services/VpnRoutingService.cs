@@ -25,7 +25,8 @@ public static class VpnRoutingService
     public static VpnRoutingPolicy BuildPolicy(
         VpnProfile profile,
         string? detectedAdapterName = null,
-        IReadOnlyList<string>? resolvedGatewayIps = null)
+        IReadOnlyList<string>? resolvedGatewayIps = null,
+        IReadOnlyList<string>? pushedDnsServers = null)
     {
         var gatewayHost = ExtractGatewayHost(profile);
         var isGatewayIp = IPAddress.TryParse(gatewayHost, out _);
@@ -119,10 +120,24 @@ public static class VpnRoutingService
             }
         }
 
+        var normalizedPushedDns = (pushedDnsServers ?? Array.Empty<string>())
+            .Where(server => !string.IsNullOrWhiteSpace(server)
+                && IPAddress.TryParse(server.Trim(), out var parsedDns)
+                && !IPAddress.Any.Equals(parsedDns)
+                && !IPAddress.IPv6Any.Equals(parsedDns))
+            .Select(server => IPAddress.Parse(server.Trim()).ToString())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         var dnsServers = SplitTokens(profile.DnsServers)
             .Where(server => !string.IsNullOrWhiteSpace(server))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+        if (dnsServers.Count == 0 && normalizedPushedDns.Count > 0)
+        {
+            dnsServers.AddRange(normalizedPushedDns);
+        }
 
         var effectiveAdapter = !string.IsNullOrWhiteSpace(detectedAdapterName)
             ? detectedAdapterName.Trim()
@@ -146,7 +161,8 @@ public static class VpnRoutingService
             IpCidrsV4 = ipCidrsV4,
             IpCidrsV6 = ipCidrsV6,
             DnsServers = dnsServers,
-            ResolvedGatewayIps = normalizedGatewayIps
+            ResolvedGatewayIps = normalizedGatewayIps,
+            PushedDnsServers = normalizedPushedDns
         };
     }
 
@@ -184,8 +200,9 @@ public static class VpnRoutingService
             }
         }
 
-        // 2. Route configured intranet domains & CIDRs through the VPN outbound (WireGuard) or OS VPN adapter (DIRECT).
-        var target = policy.UsesCoreWireGuardOutbound ? MihomoVpnOutboundName : "DIRECT";
+        // 2. Route configured intranet domains & CIDRs through the VPN outbound (WireGuard or VPN-interface-bound direct),
+        //    falling back to DIRECT only before the OS VPN adapter name has been detected.
+        var target = policy.HasCoreVpnOutbound ? MihomoVpnOutboundName : "DIRECT";
 
         foreach (var domain in policy.ExactDomains)
         {
@@ -283,12 +300,67 @@ public static class VpnRoutingService
         return true;
     }
 
+    public static bool TryBuildMihomoVpnDirectProxy(VpnRoutingPolicy policy, out Dictionary<string, object> proxy)
+    {
+        proxy = new Dictionary<string, object>();
+        if (!policy.UsesOsAdapter || string.IsNullOrWhiteSpace(policy.EffectiveAdapterName))
+        {
+            return false;
+        }
+
+        proxy = new Dictionary<string, object>
+        {
+            ["name"] = MihomoVpnOutboundName,
+            ["type"] = "direct",
+            ["udp"] = true,
+            ["interface-name"] = policy.EffectiveAdapterName
+        };
+        return true;
+    }
+
+    public static Dictionary<string, object> BuildMihomoSnifferConfig(VpnRoutingPolicy policy)
+    {
+        var skipDomains = new List<string>
+        {
+            "Mijia Cloud",
+            "+.push.apple.com"
+        };
+
+        if (!string.IsNullOrWhiteSpace(policy.GatewayHost) && !policy.IsGatewayIp)
+        {
+            skipDomains.Add(policy.GatewayHost);
+        }
+
+        return new Dictionary<string, object>
+        {
+            ["enable"] = true,
+            ["parse-pure-ip"] = true,
+            ["override-destination"] = true,
+            ["sniff"] = new Dictionary<string, object>
+            {
+                ["HTTP"] = new Dictionary<string, object>
+                {
+                    ["ports"] = new[] { "80", "8080-8880" },
+                    ["override-destination"] = true
+                },
+                ["TLS"] = new Dictionary<string, object>
+                {
+                    ["ports"] = new[] { "443", "8443" }
+                },
+                ["QUIC"] = new Dictionary<string, object>
+                {
+                    ["ports"] = new[] { "443", "8443" }
+                }
+            },
+            ["skip-domain"] = skipDomains.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+        };
+    }
+
     public static void ApplyMihomoDnsAndTunCoexistence(
         Dictionary<string, object> dnsConfig,
         Dictionary<string, object> tunConfig,
         VpnRoutingPolicy policy)
     {
-        // Exclude intranet domains from Fake-IP so corporate hosts resolve to real intranet IPs (important for SSH/RDP/SMB/SSL VPN).
         var fakeIpFilter = new List<string>
         {
             "*.lan",
@@ -301,25 +373,35 @@ public static class VpnRoutingService
             fakeIpFilter.Add(policy.GatewayHost);
         }
 
-        foreach (var exact in policy.ExactDomains)
+        // Only add configured VPN domains to fake-ip-filter when the proxy core does NOT own a VPN outbound.
+        // When HasCoreVpnOutbound is true, keeping them in Fake-IP allows Mihomo TUN to preserve the domain
+        // name and match DOMAIN / DOMAIN-SUFFIX -> VPN rules (essential for public-IP domains like *.edu.cn).
+        if (!policy.HasCoreVpnOutbound)
         {
-            fakeIpFilter.Add(exact);
-        }
+            foreach (var exact in policy.ExactDomains)
+            {
+                fakeIpFilter.Add(exact);
+            }
 
-        foreach (var suffix in policy.DomainSuffixes)
-        {
-            fakeIpFilter.Add($"+.{suffix}");
+            foreach (var suffix in policy.DomainSuffixes)
+            {
+                fakeIpFilter.Add($"+.{suffix}");
+            }
         }
 
         dnsConfig["fake-ip-filter"] = fakeIpFilter.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
-        // Route intranet domain DNS lookups to the VPN's internal DNS servers.
+        // Route intranet domain DNS lookups to the VPN's internal DNS servers (detoured through VPN outbound when available).
         if (policy.DnsServers.Count > 0 && (policy.ExactDomains.Count > 0 || policy.DomainSuffixes.Count > 0))
         {
             var nameserverPolicy = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-            var dnsValue = policy.DnsServers.Count == 1
-                ? (object)policy.DnsServers[0]
-                : policy.DnsServers.ToArray();
+            var formattedServers = policy.HasCoreVpnOutbound
+                ? policy.DnsServers.Select(s => FormatMihomoDnsServerForOutbound(s, MihomoVpnOutboundName)).ToList()
+                : policy.DnsServers.ToList();
+
+            var dnsValue = formattedServers.Count == 1
+                ? (object)formattedServers[0]
+                : formattedServers.ToArray();
 
             foreach (var exact in policy.ExactDomains)
             {
@@ -329,6 +411,15 @@ public static class VpnRoutingService
             foreach (var suffix in policy.DomainSuffixes)
             {
                 nameserverPolicy[$"+.{suffix}"] = dnsValue;
+            }
+
+            // If the VPN gateway hostname itself falls under a configured VPN domain suffix (e.g. vpn.tongji.edu.cn
+            // under *.tongji.edu.cn), keep gateway DNS resolution on direct upstream DNS to prevent a tunnel loop.
+            if (!policy.IsGatewayIp
+                && !string.IsNullOrWhiteSpace(policy.GatewayHost)
+                && IsHostMatchedByVpnDomainRules(policy.GatewayHost, policy))
+            {
+                nameserverPolicy[policy.GatewayHost] = "223.5.5.5";
             }
 
             dnsConfig["nameserver-policy"] = nameserverPolicy;
@@ -344,6 +435,41 @@ public static class VpnRoutingService
                 tunConfig["route-exclude-address"] = excludes.ToArray();
             }
         }
+    }
+
+    private static string FormatMihomoDnsServerForOutbound(string server, string outboundName)
+    {
+        var trimmed = server.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed) || trimmed.Contains('#'))
+        {
+            return trimmed;
+        }
+
+        if (IPAddress.TryParse(trimmed, out var ip))
+        {
+            return ip.AddressFamily == AddressFamily.InterNetworkV6
+                ? $"udp://[{ip}]#{outboundName}"
+                : $"{ip}#{outboundName}";
+        }
+
+        return $"{trimmed}#{outboundName}";
+    }
+
+    private static bool IsHostMatchedByVpnDomainRules(string host, VpnRoutingPolicy policy)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            return false;
+        }
+
+        if (policy.ExactDomains.Any(d => string.Equals(d, host, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return policy.DomainSuffixes.Any(suffix =>
+            string.Equals(host, suffix, StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith("." + suffix, StringComparison.OrdinalIgnoreCase));
     }
 
     public static bool TryBuildSingBoxWireGuardOutbound(VpnRoutingPolicy policy, out Dictionary<string, object> outbound)
@@ -552,6 +678,18 @@ public static class VpnRoutingService
             }
 
             rules.Insert(0, dnsRule);
+
+            // Ensure the VPN gateway hostname itself stays on local direct DNS even if it falls under a VPN domain suffix.
+            if (!policy.IsGatewayIp
+                && !string.IsNullOrWhiteSpace(policy.GatewayHost)
+                && IsHostMatchedByVpnDomainRules(policy.GatewayHost, policy))
+            {
+                rules.Insert(0, new Dictionary<string, object>
+                {
+                    ["domain"] = new[] { policy.GatewayHost },
+                    ["server"] = "dns-local"
+                });
+            }
         }
     }
 
@@ -594,8 +732,10 @@ public static class VpnRoutingService
 
     /// <summary>
     /// Builds Windows WinINet ProxyOverride entries for OS-adapter VPNs so browsers/apps bypass
-    /// 127.0.0.1:7890 for intranet domains & subnets and route directly into the VPN adapter.
-    /// In-core WireGuard VPNs do NOT bypass the system proxy because their split routing runs inside the proxy core.
+    /// 127.0.0.1:7890 for the VPN gateway and intranet CIDR subnets.
+    /// Configured VPN domains are only bypassed here before the VPN adapter name is detected; once
+    /// <see cref="VpnRoutingPolicy.HasCoreVpnOutbound"/> is true, browsers send VPN domains to the
+    /// proxy core so DOMAIN / DOMAIN-SUFFIX rules route them into the VPN interface (supporting public-IP domains).
     /// </summary>
     public static List<string> BuildSystemProxyBypassEntries(VpnRoutingPolicy? policy)
     {
@@ -620,15 +760,18 @@ public static class VpnRoutingService
             Add(policy.GatewayHost);
         }
 
-        foreach (var exact in policy.ExactDomains)
+        if (!policy.HasCoreVpnOutbound)
         {
-            Add(exact);
-        }
+            foreach (var exact in policy.ExactDomains)
+            {
+                Add(exact);
+            }
 
-        foreach (var suffix in policy.DomainSuffixes)
-        {
-            Add(suffix);
-            Add($"*.{suffix}");
+            foreach (var suffix in policy.DomainSuffixes)
+            {
+                Add(suffix);
+                Add($"*.{suffix}");
+            }
         }
 
         foreach (var cidr in policy.IpCidrsV4)
@@ -927,12 +1070,110 @@ public static class VpnRoutingService
         return string.IsNullOrWhiteSpace(first) ? null : first;
     }
 
+    public const string OpenConnectRuntimeMetaPrefix = "PROXYSTARTER_VPN_META:";
+
+    /// <summary>
+    /// Parses the structured runtime metadata line emitted by <see cref="BuildOpenConnectSplitWrapperWsf"/>:
+    /// <c>PROXYSTARTER_VPN_META:IFNAME=...|IFIDX=...|IP4=...|DNS4=...</c>.
+    /// </summary>
+    public static bool TryParseOpenConnectRuntimeMeta(
+        string? line,
+        out string? ifName,
+        out int? ifIndex,
+        out string? ip4,
+        out IReadOnlyList<string> dns4)
+    {
+        ifName = null;
+        ifIndex = null;
+        ip4 = null;
+        dns4 = Array.Empty<string>();
+
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        var markerIndex = line.IndexOf(OpenConnectRuntimeMetaPrefix, StringComparison.Ordinal);
+        if (markerIndex < 0)
+        {
+            return false;
+        }
+
+        var payload = line[(markerIndex + OpenConnectRuntimeMetaPrefix.Length)..].Trim();
+        var parsedDns = new List<string>();
+
+        foreach (var segment in payload.Split('|', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = segment.IndexOf('=');
+            if (eq <= 0)
+            {
+                continue;
+            }
+
+            var key = segment[..eq].Trim().ToUpperInvariant();
+            var rawVal = segment[(eq + 1)..].Trim();
+            if (string.IsNullOrWhiteSpace(rawVal))
+            {
+                continue;
+            }
+
+            switch (key)
+            {
+                case "IFNAME":
+                    try
+                    {
+                        ifName = Uri.UnescapeDataString(rawVal).Trim();
+                    }
+                    catch
+                    {
+                        ifName = rawVal;
+                    }
+                    break;
+
+                case "IFIDX":
+                    if (int.TryParse(rawVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx) && idx > 0)
+                    {
+                        ifIndex = idx;
+                    }
+                    break;
+
+                case "IP4":
+                    if (IPAddress.TryParse(rawVal, out var parsedIp) && parsedIp.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        ip4 = parsedIp.ToString();
+                    }
+                    break;
+
+                case "DNS4":
+                    foreach (var token in rawVal.Split(new[] { ' ', ',', ';', '\t' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (IPAddress.TryParse(token.Trim(), out var dnsIp)
+                            && !IPAddress.Any.Equals(dnsIp)
+                            && !IPAddress.IPv6Any.Equals(dnsIp))
+                        {
+                            var normalized = dnsIp.ToString();
+                            if (!parsedDns.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                            {
+                                parsedDns.Add(normalized);
+                            }
+                        }
+                    }
+                    break;
+            }
+        }
+
+        dns4 = parsedDns;
+        return true;
+    }
+
     /// <summary>
     /// Builds a Windows Script File (.wsf) wrapper executed natively by OpenConnect's <c>cscript.exe</c>
-    /// host (immune to broken <c>.js</c> file associations on Windows). In split-tunnel mode, it merges
-    /// server-pushed split-include routes (stripping 0.0.0.0/0 catch-alls) with configured intranet CIDRs,
-    /// prevents global DNS hijacking, patches <c>getDefaultGateway()</c> so the VPN outer route uses the
-    /// real physical LAN gateway instead of the proxy TUN adapter, and runs <c>vpnc-script-win.js</c>.
+    /// host (immune to broken <c>.js</c> file associations on Windows). In split-tunnel mode, it reports
+    /// exact interface/DNS metadata before preventing global DNS hijacking, merges server-pushed split-include
+    /// routes (stripping 0.0.0.0/0 catch-alls) with configured intranet CIDRs, patches <c>getDefaultGateway()</c>
+    /// so the VPN outer route uses the physical LAN gateway, runs <c>vpnc-script-win.js</c>, and adds a
+    /// high-metric (<c>metric=9000</c>) fallback route on the VPN adapter so interface-bound domain routing
+    /// (Mihomo <c>interface-name</c> / sing-box <c>bind_interface</c>) can reach public-IP domains over VPN.
     /// </summary>
     public static string BuildOpenConnectSplitWrapperWsf(
         VpnRoutingPolicy policy,
@@ -981,10 +1222,24 @@ public static class VpnRoutingService
         sb.AppendLine("var __ps_ws = WScript.CreateObject(\"WScript.Shell\");");
         sb.AppendLine("var __ps_env = __ps_ws.Environment(\"Process\");");
         sb.AppendLine("var __ps_fso = WScript.CreateObject(\"Scripting.FileSystemObject\");");
+        sb.AppendLine("var __ps_comspec = __ps_ws.ExpandEnvironmentStrings(\"%comspec%\");");
         sb.AppendLine($"var __ps_splitOnly = {(splitOnly ? "true" : "false")};");
         sb.AppendLine($"var __ps_baseScript = \"{safeBasePath}\";");
         sb.AppendLine($"var __ps_physGw = \"{EscapeJsString(safePhysicalGw)}\";");
         sb.AppendLine($"var __ps_cfgRoutes = {configuredRoutesJs};");
+        sb.AppendLine("var __ps_reason = __ps_env(\"reason\") || \"\";");
+        sb.AppendLine("var __ps_tundev = __ps_env(\"TUNDEV\") || \"\";");
+        sb.AppendLine("var __ps_tunidx = __ps_env(\"TUNIDX\") || \"\";");
+        sb.AppendLine("var __ps_ip4 = __ps_env(\"INTERNAL_IP4_ADDRESS\") || \"\";");
+        sb.AppendLine("var __ps_pushedDns4 = __ps_env(\"INTERNAL_IP4_DNS\") || \"\";");
+        sb.AppendLine();
+        sb.AppendLine("function __ps_run(cmd) {");
+        sb.AppendLine("    return __ps_ws.Run(__ps_comspec + \" /c \" + cmd, 0, true);");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("if (__ps_reason === \"connect\" || __ps_reason === \"reconnect\") {");
+        sb.AppendLine("    WScript.Echo(\"PROXYSTARTER_VPN_META:IFNAME=\" + encodeURIComponent(__ps_tundev) + \"|IFIDX=\" + __ps_tunidx + \"|IP4=\" + __ps_ip4 + \"|DNS4=\" + __ps_pushedDns4);");
+        sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("function __ps_isCatchAll(addr, maskLen) {");
         sb.AppendLine("    if (!addr) { return true; }");
@@ -1018,6 +1273,9 @@ public static class VpnRoutingService
         sb.AppendLine("    for (var __ps_j = 0; __ps_j < __ps_cfgRoutes.length; __ps_j++) {");
         sb.AppendLine("        __ps_addRoute(__ps_cfgRoutes[__ps_j].addr, __ps_cfgRoutes[__ps_j].mask, __ps_cfgRoutes[__ps_j].len);");
         sb.AppendLine("    }");
+        sb.AppendLine("    if (__ps_merged.length === 0 && __ps_ip4) {");
+        sb.AppendLine("        __ps_addRoute(__ps_ip4, \"255.255.255.255\", \"32\");");
+        sb.AppendLine("    }");
         sb.AppendLine("    if (__ps_merged.length > 0) {");
         sb.AppendLine("        __ps_env(\"CISCO_SPLIT_INC\") = String(__ps_merged.length);");
         sb.AppendLine("        for (var __ps_k = 0; __ps_k < __ps_merged.length; __ps_k++) {");
@@ -1037,6 +1295,14 @@ public static class VpnRoutingService
         sb.AppendLine("    __ps_env(\"INTERNAL_IP4_NBNS\") = \"\";");
         sb.AppendLine("}");
         sb.AppendLine();
+        sb.AppendLine("var __ps_quitSentinel = {};");
+        sb.AppendLine("function __ps_quit(code) {");
+        sb.AppendLine("    if (!code || code === 0) {");
+        sb.AppendLine("        throw __ps_quitSentinel;");
+        sb.AppendLine("    }");
+        sb.AppendLine("    WScript.Quit(code);");
+        sb.AppendLine("}");
+        sb.AppendLine();
         sb.AppendLine("if (__ps_baseScript && __ps_fso.FileExists(__ps_baseScript)) {");
         sb.AppendLine("    var __ps_stream = __ps_fso.OpenTextFile(__ps_baseScript, 1, false);");
         sb.AppendLine("    var __ps_code = __ps_stream.ReadAll();");
@@ -1044,18 +1310,20 @@ public static class VpnRoutingService
         sb.AppendLine("    if (__ps_physGw) {");
         sb.AppendLine("        __ps_code = __ps_code.replace(/function\\s+getDefaultGateway\\s*\\(\\s*\\)\\s*\\{/, \"function getDefaultGateway() { return \\\"\" + __ps_physGw + \"\\\";\");");
         sb.AppendLine("    }");
-        sb.AppendLine("    eval(__ps_code);");
-        sb.AppendLine("} else {");
-        sb.AppendLine("    var __ps_comspec = __ps_ws.ExpandEnvironmentStrings(\"%comspec%\");");
-        sb.AppendLine("    function __ps_run(cmd) {");
-        sb.AppendLine("        __ps_ws.Run(__ps_comspec + \" /c \" + cmd, 0, true);");
+        sb.AppendLine("    __ps_code = __ps_code.replace(/WScript\\.Quit\\s*\\(/gi, \"__ps_quit(\");");
+        sb.AppendLine("    try {");
+        sb.AppendLine("        eval(__ps_code);");
+        sb.AppendLine("    } catch (__ps_err) {");
+        sb.AppendLine("        if (__ps_err !== __ps_quitSentinel) {");
+        sb.AppendLine("            throw __ps_err;");
+        sb.AppendLine("        }");
         sb.AppendLine("    }");
-        sb.AppendLine("    var __ps_reason = __ps_env(\"reason\");");
-        sb.AppendLine("    var __ps_idx = __ps_env(\"TUNIDX\") || __ps_env(\"TUNDEV\");");
-        sb.AppendLine("    var __ps_ip = __ps_env(\"INTERNAL_IP4_ADDRESS\");");
+        sb.AppendLine("} else {");
+        sb.AppendLine("    var __ps_idx = __ps_tunidx || __ps_tundev;");
+        sb.AppendLine("    var __ps_ip = __ps_ip4;");
         sb.AppendLine("    var __ps_mask = __ps_env(\"INTERNAL_IP4_NETMASK\") || \"255.255.255.255\";");
         sb.AppendLine("    var __ps_vpngw = __ps_env(\"VPNGATEWAY\");");
-        sb.AppendLine("    if (__ps_reason === \"connect\" && __ps_idx && __ps_ip) {");
+        sb.AppendLine("    if ((__ps_reason === \"connect\" || __ps_reason === \"reconnect\") && __ps_idx && __ps_ip) {");
         sb.AppendLine("        if (__ps_vpngw && __ps_physGw) {");
         sb.AppendLine("            __ps_run(\"route add \" + __ps_vpngw + \" mask 255.255.255.255 \" + __ps_physGw);");
         sb.AppendLine("        }");
@@ -1082,6 +1350,19 @@ public static class VpnRoutingService
         sb.AppendLine("    } else if (__ps_reason === \"disconnect\" && __ps_vpngw) {");
         sb.AppendLine("        __ps_run(\"route delete \" + __ps_vpngw + \" mask 255.255.255.255\");");
         sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("var __ps_routeIf = __ps_tunidx || __ps_tundev;");
+        sb.AppendLine("if (__ps_splitOnly && (__ps_reason === \"connect\" || __ps_reason === \"reconnect\") && __ps_routeIf) {");
+        sb.AppendLine("    var __ps_rc = __ps_run(\"netsh interface ipv4 add route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=0.0.0.0 metric=9000 store=active\");");
+        sb.AppendLine("    if (__ps_rc !== 0 && __ps_ip4) {");
+        sb.AppendLine("        __ps_rc = __ps_run(\"netsh interface ipv4 add route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=\" + __ps_ip4 + \" metric=9000 store=active\");");
+        sb.AppendLine("        if (__ps_rc !== 0) {");
+        sb.AppendLine("            __ps_run(\"route add 0.0.0.0 mask 0.0.0.0 \" + __ps_ip4 + \" metric 9000 if \" + __ps_routeIf);");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine("} else if (__ps_splitOnly && __ps_reason === \"disconnect\" && __ps_routeIf) {");
+        sb.AppendLine("    __ps_run(\"netsh interface ipv4 delete route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" store=active\");");
         sb.AppendLine("}");
         sb.AppendLine("WScript.Quit(0);");
         sb.AppendLine("]]></script>");
@@ -1128,6 +1409,14 @@ public static class VpnRoutingService
                     args.Add(netmask);
                 }
             }
+
+            // High-metric fallback default route on the OpenVPN adapter so interface-bound domain
+            // routing (Mihomo interface-name / sing-box bind_interface) can reach public-IP domains.
+            args.Add("--route");
+            args.Add("0.0.0.0");
+            args.Add("0.0.0.0");
+            args.Add("vpn_gateway");
+            args.Add("9000");
 
             foreach (var cidr6 in policy.IpCidrsV6)
             {

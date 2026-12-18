@@ -88,6 +88,102 @@ public sealed class VpnFeatureTests
     }
 
     [Fact]
+    public void OsAdapterVpn_WithDetectedAdapterAndPushedDns_RoutesDomainsViaMihomoVpnDirectOutboundAndSniffer()
+    {
+        var profile = new VpnProfile
+        {
+            Name = "Campus Array VPN",
+            Protocol = VpnProtocolType.ArraySsl,
+            Server = "vpn.tongji.edu.cn",
+            Port = 443,
+            SplitTunnelOnly = true,
+            RouteDomains = "*.tongji.edu.cn\ntongji.edu.cn",
+            RouteCidrs = "10.0.0.0/8",
+            DnsServers = string.Empty
+        };
+
+        var policy = VpnRoutingService.BuildPolicy(
+            profile,
+            detectedAdapterName: "OpenConnect",
+            resolvedGatewayIps: new[] { "202.120.160.5" },
+            pushedDnsServers: new[] { "202.120.160.1", "202.120.160.2" });
+
+        Assert.True(policy.HasCoreVpnOutbound);
+        Assert.Equal("OpenConnect", policy.EffectiveAdapterName);
+        Assert.Equal(new[] { "202.120.160.1", "202.120.160.2" }, policy.DnsServers);
+        Assert.Equal(new[] { "202.120.160.1", "202.120.160.2" }, policy.PushedDnsServers);
+
+        Assert.True(VpnRoutingService.TryBuildMihomoVpnDirectProxy(policy, out var directProxy));
+        Assert.Equal("VPN", directProxy["name"]);
+        Assert.Equal("direct", directProxy["type"]);
+        Assert.Equal(true, directProxy["udp"]);
+        Assert.Equal("OpenConnect", directProxy["interface-name"]);
+
+        var rules = VpnRoutingService.BuildMihomoLeadingRules(policy);
+        Assert.Equal("DOMAIN,vpn.tongji.edu.cn,DIRECT", rules[0]);
+        Assert.Contains("IP-CIDR,202.120.160.5/32,DIRECT,no-resolve", rules);
+        Assert.Contains("DOMAIN-SUFFIX,tongji.edu.cn,VPN", rules);
+        Assert.Contains("IP-CIDR,10.0.0.0/8,VPN,no-resolve", rules);
+
+        var dns = new Dictionary<string, object>();
+        var tun = new Dictionary<string, object> { ["enable"] = true };
+        VpnRoutingService.ApplyMihomoDnsAndTunCoexistence(dns, tun, policy);
+
+        var fakeIpFilter = Assert.IsType<string[]>(dns["fake-ip-filter"]);
+        Assert.Contains("vpn.tongji.edu.cn", fakeIpFilter);
+        Assert.DoesNotContain("+.tongji.edu.cn", fakeIpFilter);
+
+        var nsPolicy = Assert.IsType<Dictionary<string, object>>(dns["nameserver-policy"]);
+        Assert.Equal(new[] { "202.120.160.1#VPN", "202.120.160.2#VPN" }, Assert.IsType<string[]>(nsPolicy["+.tongji.edu.cn"]));
+        // Gateway hostname under *.tongji.edu.cn stays on direct upstream DNS to prevent loop.
+        Assert.Equal("223.5.5.5", nsPolicy["vpn.tongji.edu.cn"]);
+
+        var sniffer = VpnRoutingService.BuildMihomoSnifferConfig(policy);
+        Assert.Equal(true, sniffer["enable"]);
+        Assert.Equal(true, sniffer["parse-pure-ip"]);
+        Assert.Contains("vpn.tongji.edu.cn", Assert.IsType<string[]>(sniffer["skip-domain"]));
+
+        // System proxy must NOT bypass *.tongji.edu.cn once core VPN outbound is active,
+        // so browsers send requests to Mihomo/sing-box where DOMAIN-SUFFIX -> VPN routes them.
+        var bypass = VpnRoutingService.BuildSystemProxyBypassEntries(policy);
+        Assert.Contains("vpn.tongji.edu.cn", bypass);
+        Assert.Contains("10.*", bypass);
+        Assert.DoesNotContain("tongji.edu.cn", bypass);
+        Assert.DoesNotContain("*.tongji.edu.cn", bypass);
+
+        // sing-box DNS must also keep vpn.tongji.edu.cn on dns-local before dns-vpn.
+        var sbDns = new Dictionary<string, object>
+        {
+            ["servers"] = new List<Dictionary<string, object>>(),
+            ["rules"] = new List<Dictionary<string, object>>()
+        };
+        VpnRoutingService.ApplySingBoxDnsCoexistence(sbDns, policy, VpnRoutingService.SingBoxVpnDirectTag);
+        var sbRules = Assert.IsType<List<Dictionary<string, object>>>(sbDns["rules"]);
+        Assert.Equal("dns-local", sbRules[0]["server"]);
+        Assert.Equal(new[] { "vpn.tongji.edu.cn" }, Assert.IsType<string[]>(sbRules[0]["domain"]));
+        Assert.Equal(VpnRoutingService.SingBoxVpnDnsTag, sbRules[1]["server"]);
+    }
+
+    [Fact]
+    public void TryParseOpenConnectRuntimeMeta_ParsesEncodedAdapterNameIndexIpAndDns()
+    {
+        var line = "PROXYSTARTER_VPN_META:IFNAME=%E4%BB%A5%E5%A4%AA%E7%BD%91%202|IFIDX=42|IP4=10.88.1.5|DNS4=202.120.160.1 202.120.160.2 0.0.0.0";
+        Assert.True(VpnRoutingService.TryParseOpenConnectRuntimeMeta(
+            line,
+            out var ifName,
+            out var ifIndex,
+            out var ip4,
+            out var dns4));
+
+        Assert.Equal("以太网 2", ifName);
+        Assert.Equal(42, ifIndex);
+        Assert.Equal("10.88.1.5", ip4);
+        Assert.Equal(new[] { "202.120.160.1", "202.120.160.2" }, dns4);
+
+        Assert.False(VpnRoutingService.TryParseOpenConnectRuntimeMeta("CSTP connected", out _, out _, out _, out _));
+    }
+
+    [Fact]
     public void SingBoxCoexistence_WireGuardAndOsAdapter_GeneratesExpectedOutboundsRoutesDnsAndTunExcludes()
     {
         var wgProfile = new VpnProfile
@@ -184,13 +280,24 @@ public sealed class VpnFeatureTests
         Assert.Contains("__ps_baseScript = \"C:\\\\OpenConnect\\\\vpnc-script-win.js\"", wrapper);
         Assert.Contains("__ps_env(\"INTERNAL_IP4_DNS\") = \"\"", wrapper);
         Assert.Contains("CISCO_SPLIT_INC", wrapper);
+        Assert.Contains("PROXYSTARTER_VPN_META:", wrapper);
+        Assert.Contains("metric=9000", wrapper);
+        Assert.Contains("delete route 0.0.0.0/0", wrapper);
+        Assert.Contains("__ps_quitSentinel", wrapper);
 
         if (OperatingSystem.IsWindows())
         {
+            var tempMockBase = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-base-{Guid.NewGuid():N}.js");
             var tempWsf = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-test-{Guid.NewGuid():N}.wsf");
             try
             {
-                System.IO.File.WriteAllText(tempWsf, wrapper, new System.Text.UTF8Encoding(false));
+                System.IO.File.WriteAllText(
+                    tempMockBase,
+                    "WScript.Echo(\"MOCK_VPNC_DONE\"); WScript.Quit(0);",
+                    new System.Text.UTF8Encoding(false));
+                var wrapperWithMock = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(mpPolicy, tempMockBase, "192.168.1.1");
+                System.IO.File.WriteAllText(tempWsf, wrapperWithMock, new System.Text.UTF8Encoding(false));
+
                 var psi = new System.Diagnostics.ProcessStartInfo
                 {
                     FileName = "cscript.exe",
@@ -200,18 +307,29 @@ public sealed class VpnFeatureTests
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
-                psi.Environment["reason"] = "pre-init";
+                psi.Environment["reason"] = "connect";
+                psi.Environment["TUNDEV"] = "OpenConnect";
+                psi.Environment["TUNIDX"] = "";
+                psi.Environment["INTERNAL_IP4_ADDRESS"] = "10.0.0.5";
+                psi.Environment["INTERNAL_IP4_DNS"] = "202.120.160.1";
                 using var proc = System.Diagnostics.Process.Start(psi)!;
                 var stdOut = proc.StandardOutput.ReadToEnd();
                 var stdErr = proc.StandardError.ReadToEnd();
                 proc.WaitForExit(10_000);
                 Assert.True(proc.ExitCode == 0, $"cscript failed (exit {proc.ExitCode}): {stdErr}\n{stdOut}");
+                Assert.Contains("PROXYSTARTER_VPN_META:IFNAME=OpenConnect|IFIDX=|IP4=10.0.0.5|DNS4=202.120.160.1", stdOut);
+                Assert.Contains("MOCK_VPNC_DONE", stdOut);
             }
             finally
             {
                 if (System.IO.File.Exists(tempWsf))
                 {
                     System.IO.File.Delete(tempWsf);
+                }
+
+                if (System.IO.File.Exists(tempMockBase))
+                {
+                    System.IO.File.Delete(tempMockBase);
                 }
             }
         }
@@ -228,6 +346,8 @@ public sealed class VpnFeatureTests
         Assert.Contains("--route-nopull", ovpnArgs);
         Assert.Contains("192.168.50.0", ovpnArgs);
         Assert.Contains("255.255.255.0", ovpnArgs);
+        Assert.Contains("vpn_gateway", ovpnArgs);
+        Assert.Contains("9000", ovpnArgs);
 
         var l2tpProfile = new VpnProfile
         {

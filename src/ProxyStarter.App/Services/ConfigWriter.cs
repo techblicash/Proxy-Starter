@@ -62,6 +62,12 @@ public sealed class ConfigWriter
                 string.Equals(RoutingDefaults.OutboundName(item), VpnRoutingService.MihomoVpnOutboundName, StringComparison.OrdinalIgnoreCase));
             effectiveProxies.Add(wgProxy);
         }
+        else if (vpnPolicy is not null && VpnRoutingService.TryBuildMihomoVpnDirectProxy(vpnPolicy, out var vpnDirectProxy))
+        {
+            effectiveProxies.RemoveAll(item =>
+                string.Equals(RoutingDefaults.OutboundName(item), VpnRoutingService.MihomoVpnOutboundName, StringComparison.OrdinalIgnoreCase));
+            effectiveProxies.Add(vpnDirectProxy);
+        }
 
         var tunConfig = new Dictionary<string, object>
         {
@@ -113,6 +119,12 @@ public sealed class ConfigWriter
             },
             ["rules"] = BuildRules(settings, proxyTarget, subscriptionRules, ruleProviders, vpnPolicy)
         };
+
+        if (vpnPolicy is { HasCoreVpnOutbound: true }
+            && (vpnPolicy.ExactDomains.Count > 0 || vpnPolicy.DomainSuffixes.Count > 0 || vpnPolicy.DomainKeywords.Count > 0))
+        {
+            config["sniffer"] = VpnRoutingService.BuildMihomoSnifferConfig(vpnPolicy);
+        }
 
         if (ruleProviders.Count > 0)
         {

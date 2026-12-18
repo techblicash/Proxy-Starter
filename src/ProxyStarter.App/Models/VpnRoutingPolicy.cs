@@ -19,7 +19,10 @@ public sealed class VpnRoutingPolicy
     public required IReadOnlyList<string> IpCidrsV6 { get; init; }
     public required IReadOnlyList<string> DnsServers { get; init; }
     public IReadOnlyList<string> ResolvedGatewayIps { get; init; } = System.Array.Empty<string>();
+    public IReadOnlyList<string> PushedDnsServers { get; init; } = System.Array.Empty<string>();
 
     public bool UsesCoreWireGuardOutbound => VpnProtocols.UsesCoreTunnel(Profile.Protocol);
     public bool UsesOsAdapter => !UsesCoreWireGuardOutbound;
+    public bool HasCoreVpnOutbound => UsesCoreWireGuardOutbound
+        || (UsesOsAdapter && !string.IsNullOrWhiteSpace(EffectiveAdapterName));
 }
