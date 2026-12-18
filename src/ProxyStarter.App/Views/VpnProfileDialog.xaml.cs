@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Microsoft.Win32;
+using ProxyStarter.App.Helpers;
 using ProxyStarter.App.Models;
 using Wpf.Ui.Controls;
 
@@ -23,6 +25,14 @@ public partial class VpnProfileDialog : FluentWindow
         RouteCidrsBox.Text = VpnProfile.DefaultIntranetCidrs;
         UpdateMaxHeightForWorkArea();
         Loaded += (_, _) => UpdateMaxHeightForWorkArea();
+    }
+
+    private void OnDialogContentPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (sender is DependencyObject scope)
+        {
+            MouseWheelScrollHelper.HandlePreviewMouseWheel(scope, e, DialogScrollViewer);
+        }
     }
 
     public void LoadProfile(VpnProfile existing)

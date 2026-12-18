@@ -32,8 +32,12 @@
                    FontWeight="SemiBold"
                    Margin="0,0,0,12" />
 
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,8,0">
-            <StackPanel>
+        <ScrollViewer x:Name="DialogScrollViewer"
+                      Grid.Row="1"
+                      VerticalScrollBarVisibility="Auto"
+                      Padding="0,0,8,0">
+            <StackPanel Background="Transparent"
+                        PreviewMouseWheel="OnDialogContentPreviewMouseWheel">
                 <!-- Basic Info -->
                 <Grid Margin="0,0,0,12">
                     <Grid.ColumnDefinitions>

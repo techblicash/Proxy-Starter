@@ -6,9 +6,10 @@
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
       mc:Ignorable="d"
       KeepAlive="True">
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="16">
-            <TextBlock Text="{DynamicResource Text_Rules}"
+    <StackPanel Margin="16"
+                Background="Transparent"
+                PreviewMouseWheel="OnContentPreviewMouseWheel">
+        <TextBlock Text="{DynamicResource Text_Rules}"
                        FontSize="28"
                        FontWeight="SemiBold"
                        Margin="0,0,0,16" />
@@ -66,6 +67,5 @@
                     </StackPanel>
                 </StackPanel>
             </ui:Card>
-        </StackPanel>
-    </ScrollViewer>
+    </StackPanel>
 </Page>

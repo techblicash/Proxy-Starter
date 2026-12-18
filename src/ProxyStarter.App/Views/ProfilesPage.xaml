@@ -1,4 +1,4 @@
-﻿<Page x:Class="ProxyStarter.App.Views.ProfilesPage"
+<Page x:Class="ProxyStarter.App.Views.ProfilesPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
@@ -6,9 +6,10 @@
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
       mc:Ignorable="d"
       KeepAlive="True">
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="16">
-            <TextBlock Text="{DynamicResource Text_Profiles}"
+    <StackPanel Margin="16"
+                Background="Transparent"
+                PreviewMouseWheel="OnContentPreviewMouseWheel">
+        <TextBlock Text="{DynamicResource Text_Profiles}"
                        FontSize="28"
                        FontWeight="SemiBold"
                        Margin="0,0,0,16" />
@@ -69,6 +70,5 @@
                     </DataGrid>
                 </StackPanel>
             </ui:Card>
-        </StackPanel>
-    </ScrollViewer>
+    </StackPanel>
 </Page>

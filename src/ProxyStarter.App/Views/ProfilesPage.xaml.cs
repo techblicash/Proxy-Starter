@@ -18,6 +18,11 @@ public partial class ProfilesPage : Page
         Unloaded += (_, _) => (DataContext as IPageLifecycleAware)?.OnPageDeactivated();
     }
 
+    private void OnContentPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        MouseWheelScrollHelper.HandlePreviewMouseWheel(this, e);
+    }
+
     private void OnRowEditEnding(object sender, DataGridRowEditEndingEventArgs e)
     {
         if (DataContext is ProfilesViewModel viewModel)
