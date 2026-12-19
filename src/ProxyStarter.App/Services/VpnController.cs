@@ -33,6 +33,8 @@ public sealed class VpnController : IDisposable
     private string? _activeRasConnectionName;
     private string? _tempAuthFile;
     private string? _tempSplitScriptFile;
+    private string? _tempMetaFile;
+    private CancellationTokenSource? _metaPollCts;
     private VpnProfile? _activeProfile;
     private bool _hasAppliedNrpt;
     private bool _disposed;
@@ -197,8 +199,9 @@ public sealed class VpnController : IDisposable
             _activeProfile = snapshot;
             _routingState.SetActivePolicy(newPolicy);
 
-            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
-            await SyncWindowsNrptAsync(newPolicy, cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(
+                SyncProxyCoexistenceAsync(cancellationToken),
+                SyncWindowsNrptAsync(newPolicy, cancellationToken)).ConfigureAwait(false);
             ConnectionChanged?.Invoke(this, ActiveProfile);
             EmitLog("INFO", $"Updated split-tunnel routing rules for active VPN '{snapshot.Name}'.");
         }
@@ -267,8 +270,9 @@ public sealed class VpnController : IDisposable
         var updatedPolicy = VpnRoutingService.BuildPolicy(profile, adapterName, policy.ResolvedGatewayIps);
         _routingState.SetActivePolicy(updatedPolicy);
 
-        await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
-        await SyncWindowsNrptAsync(updatedPolicy, cancellationToken).ConfigureAwait(false);
+        await Task.WhenAll(
+            SyncProxyCoexistenceAsync(cancellationToken),
+            SyncWindowsNrptAsync(updatedPolicy, cancellationToken)).ConfigureAwait(false);
     }
 
     private async Task ConnectOpenConnectAsync(VpnProfile profile, VpnRoutingPolicy policy, CancellationToken cancellationToken)
@@ -293,7 +297,16 @@ public sealed class VpnController : IDisposable
         var vpnDir = Path.Combine(AppPaths.DataDirectory, "vpn");
         Directory.CreateDirectory(vpnDir);
         var splitScriptPath = Path.Combine(vpnDir, $"vpnc-split-{profile.Id}.wsf");
-        var scriptContent = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(policy, baseVpncScript, physicalGateway);
+        var metaFilePath = Path.Combine(vpnDir, $"vpnc-meta-{profile.Id}.txt");
+        TryDeleteFile(metaFilePath);
+        TryDeleteFile(metaFilePath + ".tmp");
+        _tempMetaFile = metaFilePath;
+
+        var scriptContent = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(
+            policy,
+            baseVpncScript,
+            physicalGateway,
+            metaFilePath);
         AtomicFile.WriteAllText(splitScriptPath, scriptContent, new UTF8Encoding(false));
         _tempSplitScriptFile = splitScriptPath;
 
@@ -315,9 +328,17 @@ public sealed class VpnController : IDisposable
             PasswordSentOnStdin = !string.IsNullOrEmpty(password)
         };
 
-        // Apply routing policy BEFORE launching so VPN gateway bypass & TUN excludes are ready immediately.
+        // Only reload the proxy core BEFORE launching openconnect.exe when TUN mode is enabled,
+        // so the TUN adapter excludes the VPN gateway IP before openconnect.exe dials out.
+        // In System Proxy mode, openconnect.exe connects directly without WinINet proxy, so we
+        // avoid a redundant reload and perform a single fast reload once the VPN adapter & DNS arrive.
         _routingState.SetActivePolicy(policy);
-        await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+        var preSyncedProxy = false;
+        if (_coreController.IsRunning && _settingsStore.Settings.TunEnabled)
+        {
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            preSyncedProxy = true;
+        }
 
         var runtimeMeta = await StartManagedVpnProcessAsync(
             executable,
@@ -325,6 +346,7 @@ public sealed class VpnController : IDisposable
             stdinLines,
             promptText => VpnRoutingService.EvaluateOpenConnectPrompt(promptText, profile, promptState),
             waitForSplitScriptReady: true,
+            runtimeMetaFilePath: metaFilePath,
             onLateRuntimeReady: meta => _ = Task.Run(() => ApplyLateOpenConnectRuntimeMetaAsync(profile, policy.ResolvedGatewayIps, meta)),
             cancellationToken).ConfigureAwait(false);
 
@@ -332,17 +354,34 @@ public sealed class VpnController : IDisposable
         var policyChanged = !string.Equals(finalPolicy.EffectiveAdapterName, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase)
             || finalPolicy.PushedDnsServers.Count > 0;
 
-        if (policyChanged)
+        _routingState.SetActivePolicy(finalPolicy);
+
+        if (!string.IsNullOrWhiteSpace(finalPolicy.EffectiveAdapterName))
         {
-            _routingState.SetActivePolicy(finalPolicy);
             var dnsDesc = finalPolicy.DnsServers.Count > 0
                 ? string.Join(", ", finalPolicy.DnsServers)
                 : "system";
             EmitLog("INFO", $"Bound VPN interface '{finalPolicy.EffectiveAdapterName}' for split-tunnel domain routing (DNS: {dnsDesc}).");
-            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            EmitLog("WARNING", "Could not detect the VPN virtual network adapter name; domain-based split-tunnel routing may fall back to DIRECT.");
         }
 
-        await SyncWindowsNrptAsync(finalPolicy, cancellationToken).ConfigureAwait(false);
+        if (finalPolicy.DnsServers.Count == 0
+            && (finalPolicy.ExactDomains.Count > 0 || finalPolicy.DomainSuffixes.Count > 0))
+        {
+            EmitLog("WARNING", "VPN server did not push any internal DNS server and no custom VPN DNS is configured. Internal-only domains may require specifying a VPN DNS server in the profile.");
+        }
+
+        var postSyncTasks = new List<Task>(2);
+        if (!preSyncedProxy || policyChanged)
+        {
+            postSyncTasks.Add(SyncProxyCoexistenceAsync(cancellationToken));
+        }
+
+        postSyncTasks.Add(SyncWindowsNrptAsync(finalPolicy, cancellationToken));
+        await Task.WhenAll(postSyncTasks).ConfigureAwait(false);
     }
 
     private VpnRoutingPolicy BuildOpenConnectRuntimePolicy(
@@ -401,8 +440,9 @@ public sealed class VpnController : IDisposable
                 ? string.Join(", ", updated.DnsServers)
                 : "system";
             EmitLog("INFO", $"Updated VPN interface '{updated.EffectiveAdapterName}' for split-tunnel domain routing (DNS: {dnsDesc}).");
-            await SyncProxyCoexistenceAsync(CancellationToken.None).ConfigureAwait(false);
-            await SyncWindowsNrptAsync(updated, CancellationToken.None).ConfigureAwait(false);
+            await Task.WhenAll(
+                SyncProxyCoexistenceAsync(CancellationToken.None),
+                SyncWindowsNrptAsync(updated, CancellationToken.None)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -448,7 +488,12 @@ public sealed class VpnController : IDisposable
         var args = VpnRoutingService.BuildOpenVpnArguments(profile, policy, authFile);
 
         _routingState.SetActivePolicy(policy);
-        await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+        var preSyncedProxy = false;
+        if (_coreController.IsRunning && _settingsStore.Settings.TunEnabled)
+        {
+            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            preSyncedProxy = true;
+        }
 
         await StartManagedVpnProcessAsync(
             executable,
@@ -456,21 +501,29 @@ public sealed class VpnController : IDisposable
             Array.Empty<string>(),
             promptResponder: null,
             waitForSplitScriptReady: false,
+            runtimeMetaFilePath: null,
             onLateRuntimeReady: null,
             cancellationToken).ConfigureAwait(false);
 
         var activePolicy = policy;
         var detectedAdapter = DetectAdapterName("OpenVPN", profile.AdapterName, "Wintun", "TAP-Windows");
-        if (!string.IsNullOrWhiteSpace(detectedAdapter)
-            && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase))
+        var adapterChanged = !string.IsNullOrWhiteSpace(detectedAdapter)
+            && !string.Equals(detectedAdapter, policy.EffectiveAdapterName, StringComparison.OrdinalIgnoreCase);
+        if (adapterChanged)
         {
             activePolicy = VpnRoutingService.BuildPolicy(profile, detectedAdapter, policy.ResolvedGatewayIps);
             _routingState.SetActivePolicy(activePolicy);
             EmitLog("INFO", $"Bound OpenVPN interface '{activePolicy.EffectiveAdapterName}' for split-tunnel domain routing.");
-            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await SyncWindowsNrptAsync(activePolicy, cancellationToken).ConfigureAwait(false);
+        var postSyncTasks = new List<Task>(2);
+        if (!preSyncedProxy || adapterChanged)
+        {
+            postSyncTasks.Add(SyncProxyCoexistenceAsync(cancellationToken));
+        }
+
+        postSyncTasks.Add(SyncWindowsNrptAsync(activePolicy, cancellationToken));
+        await Task.WhenAll(postSyncTasks).ConfigureAwait(false);
     }
 
     private sealed class VpnRuntimeMetadata
@@ -479,6 +532,9 @@ public sealed class VpnController : IDisposable
         public int? IfIndex { get; set; }
         public string? Ip4 { get; set; }
         public IReadOnlyList<string> Dns4 { get; set; } = Array.Empty<string>();
+        public int? DefRouteRc { get; set; }
+        public int? SplitIncCount { get; set; }
+        public bool? BaseScriptFound { get; set; }
     }
 
     private async Task<VpnRuntimeMetadata> StartManagedVpnProcessAsync(
@@ -487,6 +543,7 @@ public sealed class VpnController : IDisposable
         IReadOnlyList<string> stdinLines,
         Func<string, OpenConnectPromptDecision>? promptResponder,
         bool waitForSplitScriptReady,
+        string? runtimeMetaFilePath,
         Action<VpnRuntimeMetadata>? onLateRuntimeReady,
         CancellationToken cancellationToken)
     {
@@ -523,6 +580,8 @@ public sealed class VpnController : IDisposable
         var scriptErrorTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var runtimeMeta = new VpnRuntimeMetadata();
         var initialStartupDone = false;
+        var configuredFallbackArmed = false;
+        string? lastLoggedMetaSummary = null;
         string? diagnosticHint = null;
         string? scriptErrorLine = null;
 
@@ -531,23 +590,25 @@ public sealed class VpnController : IDisposable
             IfName = runtimeMeta.IfName,
             IfIndex = runtimeMeta.IfIndex,
             Ip4 = runtimeMeta.Ip4,
-            Dns4 = runtimeMeta.Dns4.ToArray()
+            Dns4 = runtimeMeta.Dns4.ToArray(),
+            DefRouteRc = runtimeMeta.DefRouteRc,
+            SplitIncCount = runtimeMeta.SplitIncCount,
+            BaseScriptFound = runtimeMeta.BaseScriptFound
         };
 
-        void RecordOutputLine(string level, string line)
+        bool TryHandleRuntimeMarkerLine(string line)
         {
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                return;
-            }
-
             if (VpnRoutingService.TryParseOpenConnectRuntimeMeta(
                     line,
                     out var metaIfName,
                     out var metaIfIndex,
                     out var metaIp4,
-                    out var metaDns4))
+                    out var metaDns4,
+                    out var metaDefRc,
+                    out var metaSplitInc,
+                    out var metaBaseFound))
             {
+                string? summaryToLog = null;
                 lock (outputLock)
                 {
                     if (!string.IsNullOrWhiteSpace(metaIfName))
@@ -569,12 +630,54 @@ public sealed class VpnController : IDisposable
                     {
                         runtimeMeta.Dns4 = metaDns4;
                     }
+
+                    if (metaDefRc.HasValue)
+                    {
+                        runtimeMeta.DefRouteRc = metaDefRc;
+                    }
+
+                    if (metaSplitInc.HasValue)
+                    {
+                        runtimeMeta.SplitIncCount = metaSplitInc;
+                    }
+
+                    if (metaBaseFound.HasValue)
+                    {
+                        runtimeMeta.BaseScriptFound = metaBaseFound;
+                    }
+
+                    var candidateSummary =
+                        $"adapter='{runtimeMeta.IfName ?? "?"}', ifIndex={runtimeMeta.IfIndex?.ToString() ?? "?"}, ip={runtimeMeta.Ip4 ?? "?"}, dns=[{string.Join(", ", runtimeMeta.Dns4)}], splitRoutes={runtimeMeta.SplitIncCount?.ToString() ?? "?"}, defRouteRc={runtimeMeta.DefRouteRc?.ToString() ?? "?"}";
+                    if (!string.Equals(candidateSummary, lastLoggedMetaSummary, StringComparison.Ordinal))
+                    {
+                        lastLoggedMetaSummary = candidateSummary;
+                        summaryToLog = candidateSummary;
+                    }
                 }
 
-                EmitLog(
-                    "INFO",
-                    $"VPN tunnel interface detected: adapter='{metaIfName ?? "?"}', ifIndex={metaIfIndex?.ToString() ?? "?"}, ip={metaIp4 ?? "?"}, dns=[{string.Join(", ", metaDns4)}]");
-                return;
+                if (!string.IsNullOrWhiteSpace(summaryToLog))
+                {
+                    EmitLog("INFO", $"VPN tunnel interface detected: {summaryToLog}");
+                }
+
+                return true;
+            }
+
+            if (VpnRoutingService.TryParseOpenConnectRuntimeError(line, out var runtimeError))
+            {
+                lock (outputLock)
+                {
+                    if (startupOutput.Length < 4096)
+                    {
+                        startupOutput.AppendLine(runtimeError);
+                    }
+
+                    scriptErrorLine ??= runtimeError;
+                }
+
+                EmitLog("ERROR", $"VPN split-tunnel script error: {runtimeError}");
+                scriptErrorTcs.TrySetResult(true);
+                return true;
             }
 
             if (line.Contains(VpnRoutingService.OpenConnectRuntimeReadyMarker, StringComparison.Ordinal))
@@ -594,6 +697,21 @@ public sealed class VpnController : IDisposable
                     onLateRuntimeReady?.Invoke(lateSnapshot);
                 }
 
+                return true;
+            }
+
+            return false;
+        }
+
+        void RecordOutputLine(string level, string line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return;
+            }
+
+            if (TryHandleRuntimeMarkerLine(line))
+            {
                 return;
             }
 
@@ -614,14 +732,33 @@ public sealed class VpnController : IDisposable
             EmitLog(level, line);
             if (waitForSplitScriptReady)
             {
-                // OpenConnect prints "CSTP connected", "Established DTLS", and "Configured as ..." BEFORE
-                // executing --script (reason=connect). Wait for PROXYSTARTER_VPN_READY (with a short fallback
-                // after "Route configuration done" in case an external script omits the marker).
+                // OpenConnect on Windows executes --script with bInheritHandles=FALSE, so the primary
+                // completion signal arrives via runtimeMetaFilePath (written atomically by vpnc-split.wsf).
+                // Keep short fallbacks on stdout milestones so startup never stalls if a custom script omits them.
                 if (line.Contains("Route configuration done", StringComparison.OrdinalIgnoreCase))
                 {
                     _ = Task.Delay(1500, CancellationToken.None).ContinueWith(
                         _ => connectedTcs.TrySetResult(true),
                         TaskScheduler.Default);
+                }
+                else if (line.Contains("Configured as ", StringComparison.OrdinalIgnoreCase))
+                {
+                    var shouldArm = false;
+                    lock (outputLock)
+                    {
+                        if (!configuredFallbackArmed)
+                        {
+                            configuredFallbackArmed = true;
+                            shouldArm = true;
+                        }
+                    }
+
+                    if (shouldArm)
+                    {
+                        _ = Task.Delay(4000, CancellationToken.None).ContinueWith(
+                            _ => connectedTcs.TrySetResult(true),
+                            TaskScheduler.Default);
+                    }
                 }
             }
             else if (IsTunnelConnectedLine(line))
@@ -630,8 +767,14 @@ public sealed class VpnController : IDisposable
             }
         }
 
+        var metaPollCts = new CancellationTokenSource();
+        _metaPollCts?.Cancel();
+        _metaPollCts?.Dispose();
+        _metaPollCts = metaPollCts;
+
         process.Exited += (_, _) =>
         {
+            metaPollCts.Cancel();
             exitedTcs.TrySetResult(true);
             if (ReferenceEquals(_vpnProcess, process))
             {
@@ -642,12 +785,28 @@ public sealed class VpnController : IDisposable
 
         if (!process.Start())
         {
+            metaPollCts.Cancel();
+            metaPollCts.Dispose();
+            if (ReferenceEquals(_metaPollCts, metaPollCts))
+            {
+                _metaPollCts = null;
+            }
+
             process.Dispose();
             stdinLock.Dispose();
             throw new InvalidOperationException($"Failed to start VPN client: {executablePath}");
         }
 
         _jobObject.TryAssignProcess(process);
+
+        if (waitForSplitScriptReady && !string.IsNullOrWhiteSpace(runtimeMetaFilePath))
+        {
+            _ = Task.Run(() => PollRuntimeMetaFileAsync(
+                runtimeMetaFilePath,
+                process,
+                TryHandleRuntimeMarkerLine,
+                metaPollCts.Token));
+        }
 
         Task? stdoutDrainTask = null;
         Task? stderrDrainTask = null;
@@ -783,8 +942,8 @@ public sealed class VpnController : IDisposable
 
         _vpnProcess = process;
 
-        // Wait until tunnel script reports ready/connected, exits early, script fails, or grace period completes.
-        var graceDelayTask = Task.Delay(TimeSpan.FromSeconds(waitForSplitScriptReady ? 25 : 15), cancellationToken);
+        // Wait until tunnel script writes runtime metadata/ready marker, exits early, script fails, or grace period completes.
+        var graceDelayTask = Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
         await Task.WhenAny(connectedTcs.Task, exitedTcs.Task, scriptErrorTcs.Task, graceDelayTask).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -860,6 +1019,66 @@ public sealed class VpnController : IDisposable
         {
             initialStartupDone = true;
             return SnapshotRuntimeMetaLocked();
+        }
+    }
+
+    private static async Task PollRuntimeMetaFileAsync(
+        string metaFilePath,
+        Process process,
+        Func<string, bool> handleMarkerLine,
+        CancellationToken cancellationToken)
+    {
+        DateTime lastWriteUtc = DateTime.MinValue;
+        long lastLength = -1;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (process.HasExited)
+                {
+                    break;
+                }
+            }
+            catch
+            {
+                break;
+            }
+
+            try
+            {
+                var info = new FileInfo(metaFilePath);
+                if (info.Exists && (info.LastWriteTimeUtc != lastWriteUtc || info.Length != lastLength))
+                {
+                    var lines = File.ReadAllLines(metaFilePath);
+                    lastWriteUtc = info.LastWriteTimeUtc;
+                    lastLength = info.Length;
+
+                    foreach (var line in lines)
+                    {
+                        if (!string.IsNullOrWhiteSpace(line))
+                        {
+                            handleMarkerLine(line);
+                        }
+                    }
+                }
+            }
+            catch (IOException)
+            {
+                // File is mid-replace; retry on the next tick.
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
 
@@ -969,6 +1188,23 @@ public sealed class VpnController : IDisposable
         var previousName = _activeProfile?.Name;
         var hadConnection = _activeProfile is not null || _vpnProcess is not null || !string.IsNullOrWhiteSpace(_activeRasConnectionName);
 
+        var pollCts = _metaPollCts;
+        _metaPollCts = null;
+        if (pollCts is not null)
+        {
+            try
+            {
+                pollCts.Cancel();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                pollCts.Dispose();
+            }
+        }
+
         if (_vpnProcess is not null)
         {
             var process = _vpnProcess;
@@ -1009,14 +1245,20 @@ public sealed class VpnController : IDisposable
         _activeProfile = null;
         _routingState.SetActivePolicy(null);
 
+        var cleanupTasks = new List<Task>(2);
         if (_hasAppliedNrpt)
         {
-            await SyncWindowsNrptAsync(null, CancellationToken.None).ConfigureAwait(false);
+            cleanupTasks.Add(SyncWindowsNrptAsync(null, CancellationToken.None));
         }
 
         if (syncProxyCore && hadConnection)
         {
-            await SyncProxyCoexistenceAsync(cancellationToken).ConfigureAwait(false);
+            cleanupTasks.Add(SyncProxyCoexistenceAsync(cancellationToken));
+        }
+
+        if (cleanupTasks.Count > 0)
+        {
+            await Task.WhenAll(cleanupTasks).ConfigureAwait(false);
         }
 
         if (hadConnection)
@@ -1424,6 +1666,12 @@ public sealed class VpnController : IDisposable
         _tempAuthFile = null;
         TryDeleteFile(_tempSplitScriptFile);
         _tempSplitScriptFile = null;
+        if (!string.IsNullOrWhiteSpace(_tempMetaFile))
+        {
+            TryDeleteFile(_tempMetaFile);
+            TryDeleteFile(_tempMetaFile + ".tmp");
+            _tempMetaFile = null;
+        }
     }
 
     private static void TryDeleteFile(string? path)

@@ -117,6 +117,7 @@ public sealed class VpnFeatureTests
         Assert.Equal("VPN", directProxy["name"]);
         Assert.Equal("direct", directProxy["type"]);
         Assert.Equal(true, directProxy["udp"]);
+        Assert.Equal("ipv4", directProxy["ip-version"]);
         Assert.Equal("OpenConnect", directProxy["interface-name"]);
 
         var rules = VpnRoutingService.BuildMihomoLeadingRules(policy);
@@ -181,20 +182,30 @@ public sealed class VpnFeatureTests
     [Fact]
     public void TryParseOpenConnectRuntimeMeta_ParsesEncodedAdapterNameIndexIpAndDns()
     {
-        var line = "PROXYSTARTER_VPN_META:IFNAME=%E4%BB%A5%E5%A4%AA%E7%BD%91%202|IFIDX=42|IP4=10.88.1.5|DNS4=202.120.160.1 202.120.160.2 0.0.0.0";
+        var line = "PROXYSTARTER_VPN_META:IFNAME=%E4%BB%A5%E5%A4%AA%E7%BD%91%202|IFIDX=42|IP4=10.88.1.5|DNS4=202.120.160.1 202.120.160.2 0.0.0.0|SPLIT_INC=3|BASE=1|DEF_RC=0";
         Assert.True(VpnRoutingService.TryParseOpenConnectRuntimeMeta(
             line,
             out var ifName,
             out var ifIndex,
             out var ip4,
-            out var dns4));
+            out var dns4,
+            out var defRouteRc,
+            out var splitIncCount,
+            out var baseScriptFound));
 
         Assert.Equal("以太网 2", ifName);
         Assert.Equal(42, ifIndex);
         Assert.Equal("10.88.1.5", ip4);
         Assert.Equal(new[] { "202.120.160.1", "202.120.160.2" }, dns4);
+        Assert.Equal(0, defRouteRc);
+        Assert.Equal(3, splitIncCount);
+        Assert.Equal(true, baseScriptFound);
 
         Assert.False(VpnRoutingService.TryParseOpenConnectRuntimeMeta("CSTP connected", out _, out _, out _, out _));
+
+        Assert.True(VpnRoutingService.TryParseOpenConnectRuntimeError("PROXYSTARTER_VPN_ERROR:Access is denied", out var err));
+        Assert.Equal("Access is denied", err);
+        Assert.False(VpnRoutingService.TryParseOpenConnectRuntimeError("PROXYSTARTER_VPN_READY", out _));
     }
 
     [Fact]
@@ -284,7 +295,8 @@ public sealed class VpnFeatureTests
         var wrapper = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(
             mpPolicy,
             @"C:\OpenConnect\vpnc-script-win.js",
-            "192.168.1.1");
+            "192.168.1.1",
+            @"C:\Users\测试\AppData\Local\ProxyStarter\vpn\vpnc-meta.txt");
         var parsedXml = System.Xml.Linq.XDocument.Parse(wrapper);
         Assert.Equal("job", parsedXml.Root?.Name.LocalName);
         Assert.Contains("language=\"JScript\"", wrapper);
@@ -292,10 +304,13 @@ public sealed class VpnFeatureTests
         Assert.Contains("{addr:\"172.16.10.0\",mask:\"255.255.255.0\",len:\"24\"}", wrapper);
         Assert.Contains("__ps_physGw = \"192.168.1.1\"", wrapper);
         Assert.Contains("__ps_baseScript = \"C:\\\\OpenConnect\\\\vpnc-script-win.js\"", wrapper);
+        Assert.Contains(@"\u6d4b\u8bd5", wrapper);
         Assert.Contains("__ps_env(\"INTERNAL_IP4_DNS\") = \"\"", wrapper);
         Assert.Contains("CISCO_SPLIT_INC", wrapper);
         Assert.Contains("PROXYSTARTER_VPN_META:", wrapper);
         Assert.Contains("PROXYSTARTER_VPN_READY", wrapper);
+        Assert.Contains("PROXYSTARTER_VPN_ERROR:", wrapper);
+        Assert.Contains("__ps_writeMeta", wrapper);
         Assert.Contains("__ps_parsePushedDns", wrapper);
         Assert.Contains("metric=9000", wrapper);
         Assert.Contains("delete route 0.0.0.0/0", wrapper);
@@ -303,51 +318,84 @@ public sealed class VpnFeatureTests
 
         if (OperatingSystem.IsWindows())
         {
-            var tempMockBase = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-base-{Guid.NewGuid():N}.js");
-            var tempWsf = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-test-{Guid.NewGuid():N}.wsf");
+            var tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-测试-{Guid.NewGuid():N}");
+            System.IO.Directory.CreateDirectory(tempDir);
+            var tempMockBase = System.IO.Path.Combine(tempDir, "mock-base.js");
+            var tempWsf = System.IO.Path.Combine(tempDir, "split-test.wsf");
+            var tempMeta = System.IO.Path.Combine(tempDir, "vpnc-meta.txt");
             try
             {
                 System.IO.File.WriteAllText(
                     tempMockBase,
                     "WScript.Echo(\"MOCK_VPNC_DONE\"); WScript.Quit(0);",
                     new System.Text.UTF8Encoding(false));
-                var wrapperWithMock = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(mpPolicy, tempMockBase, "192.168.1.1");
+                var wrapperWithMock = VpnRoutingService.BuildOpenConnectSplitWrapperWsf(mpPolicy, tempMockBase, "192.168.1.1", tempMeta);
                 System.IO.File.WriteAllText(tempWsf, wrapperWithMock, new System.Text.UTF8Encoding(false));
 
-                var psi = new System.Diagnostics.ProcessStartInfo
+                System.Diagnostics.ProcessStartInfo CreateWsfPsi(string reason)
                 {
-                    FileName = "cscript.exe",
-                    Arguments = $"//nologo \"{tempWsf}\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                psi.Environment["reason"] = "connect";
-                psi.Environment["TUNDEV"] = "OpenConnect";
-                psi.Environment["TUNIDX"] = "";
-                psi.Environment["INTERNAL_IP4_ADDRESS"] = "10.0.0.5";
-                psi.Environment["INTERNAL_IP4_DNS"] = "202.120.160.1";
-                using var proc = System.Diagnostics.Process.Start(psi)!;
-                var stdOut = proc.StandardOutput.ReadToEnd();
-                var stdErr = proc.StandardError.ReadToEnd();
-                proc.WaitForExit(10_000);
-                Assert.True(proc.ExitCode == 0, $"cscript failed (exit {proc.ExitCode}): {stdErr}\n{stdOut}");
-                var metaIdx = stdOut.IndexOf("PROXYSTARTER_VPN_META:IFNAME=OpenConnect|IFIDX=|IP4=10.0.0.5|DNS4=202.120.160.1", StringComparison.Ordinal);
-                var mockIdx = stdOut.IndexOf("MOCK_VPNC_DONE", StringComparison.Ordinal);
-                var readyIdx = stdOut.IndexOf("PROXYSTARTER_VPN_READY", StringComparison.Ordinal);
-                Assert.True(metaIdx >= 0 && mockIdx > metaIdx && readyIdx > mockIdx, $"Unexpected WSF output order:\n{stdOut}");
+                    var psi = new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "cscript.exe",
+                        Arguments = $"//nologo \"{tempWsf}\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    psi.Environment["reason"] = reason;
+                    psi.Environment["TUNDEV"] = "以太网 2";
+                    psi.Environment["TUNIDX"] = "";
+                    psi.Environment["INTERNAL_IP4_ADDRESS"] = "10.0.0.5";
+                    psi.Environment["INTERNAL_IP4_DNS"] = "202.120.160.1";
+                    return psi;
+                }
+
+                using (var proc = System.Diagnostics.Process.Start(CreateWsfPsi("connect"))!)
+                {
+                    var stdOut = proc.StandardOutput.ReadToEnd();
+                    var stdErr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit(10_000);
+                    Assert.True(proc.ExitCode == 0, $"cscript connect failed (exit {proc.ExitCode}): {stdErr}\n{stdOut}");
+                    var mockIdx = stdOut.IndexOf("MOCK_VPNC_DONE", StringComparison.Ordinal);
+                    var readyIdx = stdOut.IndexOf("PROXYSTARTER_VPN_READY", StringComparison.Ordinal);
+                    Assert.True(mockIdx >= 0 && readyIdx > mockIdx, $"Unexpected WSF stdout order:\n{stdOut}");
+                }
+
+                Assert.True(System.IO.File.Exists(tempMeta), "WSF connect must atomically create the runtime metadata file.");
+                var metaLines = System.IO.File.ReadAllLines(tempMeta);
+                Assert.Contains(metaLines, line => line.Contains(VpnRoutingService.OpenConnectRuntimeReadyMarker, StringComparison.Ordinal));
+                var metaLine = Assert.Single(metaLines, line => line.StartsWith(VpnRoutingService.OpenConnectRuntimeMetaPrefix, StringComparison.Ordinal));
+                Assert.True(VpnRoutingService.TryParseOpenConnectRuntimeMeta(
+                    metaLine,
+                    out var parsedIfName,
+                    out _,
+                    out var parsedIp4,
+                    out var parsedDns4,
+                    out _,
+                    out var parsedSplitInc,
+                    out var parsedBaseFound));
+                Assert.Equal("以太网 2", parsedIfName);
+                Assert.Equal("10.0.0.5", parsedIp4);
+                Assert.Equal(new[] { "202.120.160.1" }, parsedDns4);
+                Assert.Equal(2, parsedSplitInc);
+                Assert.Equal(true, parsedBaseFound);
+
+                using (var proc = System.Diagnostics.Process.Start(CreateWsfPsi("disconnect"))!)
+                {
+                    _ = proc.StandardOutput.ReadToEnd();
+                    var stdErr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit(10_000);
+                    Assert.True(proc.ExitCode == 0, $"cscript disconnect failed (exit {proc.ExitCode}): {stdErr}");
+                }
+
+                Assert.False(System.IO.File.Exists(tempMeta), "WSF disconnect must delete the runtime metadata file.");
             }
             finally
             {
-                if (System.IO.File.Exists(tempWsf))
+                if (System.IO.Directory.Exists(tempDir))
                 {
-                    System.IO.File.Delete(tempWsf);
-                }
-
-                if (System.IO.File.Exists(tempMockBase))
-                {
-                    System.IO.File.Delete(tempMockBase);
+                    System.IO.Directory.Delete(tempDir, recursive: true);
                 }
             }
         }

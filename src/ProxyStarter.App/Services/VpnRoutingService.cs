@@ -313,6 +313,7 @@ public static class VpnRoutingService
             ["name"] = MihomoVpnOutboundName,
             ["type"] = "direct",
             ["udp"] = true,
+            ["ip-version"] = "ipv4",
             ["interface-name"] = policy.EffectiveAdapterName
         };
         return true;
@@ -1072,11 +1073,39 @@ public static class VpnRoutingService
 
     public const string OpenConnectRuntimeMetaPrefix = "PROXYSTARTER_VPN_META:";
     public const string OpenConnectRuntimeReadyMarker = "PROXYSTARTER_VPN_READY";
+    public const string OpenConnectRuntimeErrorPrefix = "PROXYSTARTER_VPN_ERROR:";
     public const string WindowsNrptComment = "ProxyStarter-VPN";
 
     /// <summary>
+    /// Parses a structured error line emitted by <see cref="BuildOpenConnectSplitWrapperWsf"/>:
+    /// <c>PROXYSTARTER_VPN_ERROR:&lt;message&gt;</c>.
+    /// </summary>
+    public static bool TryParseOpenConnectRuntimeError(string? line, out string errorMessage)
+    {
+        errorMessage = string.Empty;
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        var markerIndex = line.IndexOf(OpenConnectRuntimeErrorPrefix, StringComparison.Ordinal);
+        if (markerIndex < 0)
+        {
+            return false;
+        }
+
+        errorMessage = line[(markerIndex + OpenConnectRuntimeErrorPrefix.Length)..].Trim();
+        if (string.IsNullOrWhiteSpace(errorMessage))
+        {
+            errorMessage = "OpenConnect split-tunnel script reported an error.";
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Parses the structured runtime metadata line emitted by <see cref="BuildOpenConnectSplitWrapperWsf"/>:
-    /// <c>PROXYSTARTER_VPN_META:IFNAME=...|IFIDX=...|IP4=...|DNS4=...</c>.
+    /// <c>PROXYSTARTER_VPN_META:IFNAME=...|IFIDX=...|IP4=...|DNS4=...|SPLIT_INC=...|BASE=...|DEF_RC=...</c>.
     /// </summary>
     public static bool TryParseOpenConnectRuntimeMeta(
         string? line,
@@ -1085,10 +1114,34 @@ public static class VpnRoutingService
         out string? ip4,
         out IReadOnlyList<string> dns4)
     {
+        return TryParseOpenConnectRuntimeMeta(
+            line,
+            out ifName,
+            out ifIndex,
+            out ip4,
+            out dns4,
+            out _,
+            out _,
+            out _);
+    }
+
+    public static bool TryParseOpenConnectRuntimeMeta(
+        string? line,
+        out string? ifName,
+        out int? ifIndex,
+        out string? ip4,
+        out IReadOnlyList<string> dns4,
+        out int? defRouteRc,
+        out int? splitIncCount,
+        out bool? baseScriptFound)
+    {
         ifName = null;
         ifIndex = null;
         ip4 = null;
         dns4 = Array.Empty<string>();
+        defRouteRc = null;
+        splitIncCount = null;
+        baseScriptFound = null;
 
         if (string.IsNullOrWhiteSpace(line))
         {
@@ -1161,6 +1214,24 @@ public static class VpnRoutingService
                         }
                     }
                     break;
+
+                case "DEF_RC":
+                    if (int.TryParse(rawVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rc))
+                    {
+                        defRouteRc = rc;
+                    }
+                    break;
+
+                case "SPLIT_INC":
+                    if (int.TryParse(rawVal, NumberStyles.Integer, CultureInfo.InvariantCulture, out var splitCount) && splitCount >= 0)
+                    {
+                        splitIncCount = splitCount;
+                    }
+                    break;
+
+                case "BASE":
+                    baseScriptFound = rawVal == "1" || rawVal.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    break;
             }
         }
 
@@ -1170,20 +1241,26 @@ public static class VpnRoutingService
 
     /// <summary>
     /// Builds a Windows Script File (.wsf) wrapper executed natively by OpenConnect's <c>cscript.exe</c>
-    /// host (immune to broken <c>.js</c> file associations on Windows). In split-tunnel mode, it reports
-    /// exact interface/DNS metadata before preventing global DNS hijacking, merges server-pushed split-include
-    /// routes (stripping 0.0.0.0/0 catch-alls) with configured intranet CIDRs, patches <c>getDefaultGateway()</c>
-    /// so the VPN outer route uses the physical LAN gateway, runs <c>vpnc-script-win.js</c>, and adds a
-    /// high-metric (<c>metric=9000</c>) fallback route on the VPN adapter so interface-bound domain routing
-    /// (Mihomo <c>interface-name</c> / sing-box <c>bind_interface</c>) can reach public-IP domains over VPN.
+    /// host (immune to broken <c>.js</c> file associations on Windows). Because OpenConnect on Windows
+    /// launches <c>cscript.exe</c> with <c>bInheritHandles = FALSE</c> (discarding script stdout/stderr),
+    /// the wrapper atomically writes runtime interface/DNS metadata and readiness markers to
+    /// <paramref name="runtimeMetaFilePath"/> via <c>Scripting.FileSystemObject</c> in addition to echoing
+    /// them to stdout. In split-tunnel mode, it prevents global DNS hijacking, merges server-pushed
+    /// split-include routes (stripping 0.0.0.0/0 catch-alls) with configured intranet CIDRs, patches
+    /// <c>getDefaultGateway()</c> so the VPN outer route uses the physical LAN gateway, runs
+    /// <c>vpnc-script-win.js</c>, adds a high-metric (<c>metric=9000</c>) fallback route and DNS <c>/32</c>
+    /// host routes on the VPN adapter so interface-bound domain routing (Mihomo <c>interface-name</c> /
+    /// sing-box <c>bind_interface</c>) and Windows NRPT split-DNS work reliably for all configured domains.
     /// </summary>
     public static string BuildOpenConnectSplitWrapperWsf(
         VpnRoutingPolicy policy,
         string? baseVpncScriptPath,
-        string? physicalGatewayIpv4 = null)
+        string? physicalGatewayIpv4 = null,
+        string? runtimeMetaFilePath = null)
     {
         var splitOnly = policy.Profile.SplitTunnelOnly;
         var safeBasePath = EscapeJsString(baseVpncScriptPath ?? string.Empty);
+        var safeMetaPath = EscapeJsString(runtimeMetaFilePath ?? string.Empty);
         var safePhysicalGw = !string.IsNullOrWhiteSpace(physicalGatewayIpv4)
             && IPAddress.TryParse(physicalGatewayIpv4.Trim(), out var parsedGw)
             && parsedGw.AddressFamily == AddressFamily.InterNetwork
@@ -1216,6 +1293,11 @@ public static class VpnRoutingService
         }
         configuredRoutesJs.Append(']');
 
+        var configuredDnsIps = ExtractDnsServerIps(policy.DnsServers)
+            .Where(ip => IPAddress.TryParse(ip, out var parsed) && parsed.AddressFamily == AddressFamily.InterNetwork)
+            .ToList();
+        var configuredDnsJs = "[" + string.Join(",", configuredDnsIps.Select(ip => $"\"{EscapeJsString(ip)}\"")) + "]";
+
         var sb = new StringBuilder();
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
         sb.AppendLine("<job>");
@@ -1227,20 +1309,61 @@ public static class VpnRoutingService
         sb.AppendLine("var __ps_comspec = __ps_ws.ExpandEnvironmentStrings(\"%comspec%\");");
         sb.AppendLine($"var __ps_splitOnly = {(splitOnly ? "true" : "false")};");
         sb.AppendLine($"var __ps_baseScript = \"{safeBasePath}\";");
+        sb.AppendLine($"var __ps_metaFile = \"{safeMetaPath}\";");
         sb.AppendLine($"var __ps_physGw = \"{EscapeJsString(safePhysicalGw)}\";");
         sb.AppendLine($"var __ps_cfgRoutes = {configuredRoutesJs};");
+        sb.AppendLine($"var __ps_cfgDns = {configuredDnsJs};");
         sb.AppendLine("var __ps_reason = __ps_env(\"reason\") || \"\";");
         sb.AppendLine("var __ps_tundev = __ps_env(\"TUNDEV\") || \"\";");
         sb.AppendLine("var __ps_tunidx = __ps_env(\"TUNIDX\") || \"\";");
         sb.AppendLine("var __ps_ip4 = __ps_env(\"INTERNAL_IP4_ADDRESS\") || \"\";");
         sb.AppendLine("var __ps_pushedDns4 = __ps_env(\"INTERNAL_IP4_DNS\") || \"\";");
+        sb.AppendLine("var __ps_baseFound = false;");
+        sb.AppendLine("var __ps_splitCount = 0;");
+        sb.AppendLine("var __ps_defRouteRc = -1;");
         sb.AppendLine();
         sb.AppendLine("function __ps_run(cmd) {");
         sb.AppendLine("    return __ps_ws.Run(__ps_comspec + \" /c \" + cmd, 0, true);");
         sb.AppendLine("}");
         sb.AppendLine();
+        sb.AppendLine("function __ps_writeMeta(lines) {");
+        sb.AppendLine("    if (!__ps_metaFile) { return; }");
+        sb.AppendLine("    try {");
+        sb.AppendLine("        var tmp = __ps_metaFile + \".tmp\";");
+        sb.AppendLine("        var out = __ps_fso.CreateTextFile(tmp, true, true);");
+        sb.AppendLine("        for (var i = 0; i < lines.length; i++) {");
+        sb.AppendLine("            out.WriteLine(lines[i]);");
+        sb.AppendLine("        }");
+        sb.AppendLine("        out.Close();");
+        sb.AppendLine("        if (__ps_fso.FileExists(__ps_metaFile)) {");
+        sb.AppendLine("            __ps_fso.DeleteFile(__ps_metaFile, true);");
+        sb.AppendLine("        }");
+        sb.AppendLine("        __ps_fso.MoveFile(tmp, __ps_metaFile);");
+        sb.AppendLine("    } catch (__ps_werr) {");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("function __ps_deleteMeta() {");
+        sb.AppendLine("    if (!__ps_metaFile) { return; }");
+        sb.AppendLine("    try {");
+        sb.AppendLine("        if (__ps_fso.FileExists(__ps_metaFile)) { __ps_fso.DeleteFile(__ps_metaFile, true); }");
+        sb.AppendLine("        if (__ps_fso.FileExists(__ps_metaFile + \".tmp\")) { __ps_fso.DeleteFile(__ps_metaFile + \".tmp\", true); }");
+        sb.AppendLine("    } catch (__ps_derr) {");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("function __ps_reportError(msg) {");
+        sb.AppendLine($"    var line = \"{OpenConnectRuntimeErrorPrefix}\" + String(msg || \"Unknown script error\").replace(/[\\r\\n]+/g, \" \");");
+        sb.AppendLine("    WScript.Echo(line);");
+        sb.AppendLine("    __ps_writeMeta([line]);");
+        sb.AppendLine("}");
+        sb.AppendLine();
+        sb.AppendLine("function __ps_buildMetaLine() {");
+        sb.AppendLine($"    return \"{OpenConnectRuntimeMetaPrefix}IFNAME=\" + encodeURIComponent(__ps_tundev) + \"|IFIDX=\" + __ps_tunidx + \"|IP4=\" + __ps_ip4 + \"|DNS4=\" + __ps_pushedDns4 + \"|SPLIT_INC=\" + __ps_splitCount + \"|BASE=\" + (__ps_baseFound ? \"1\" : \"0\") + \"|DEF_RC=\" + __ps_defRouteRc;");
+        sb.AppendLine("}");
+        sb.AppendLine();
         sb.AppendLine("if (__ps_reason === \"connect\" || __ps_reason === \"reconnect\") {");
-        sb.AppendLine("    WScript.Echo(\"PROXYSTARTER_VPN_META:IFNAME=\" + encodeURIComponent(__ps_tundev) + \"|IFIDX=\" + __ps_tunidx + \"|IP4=\" + __ps_ip4 + \"|DNS4=\" + __ps_pushedDns4);");
+        sb.AppendLine($"    WScript.Echo(\"{OpenConnectRuntimeMetaPrefix}IFNAME=\" + encodeURIComponent(__ps_tundev) + \"|IFIDX=\" + __ps_tunidx + \"|IP4=\" + __ps_ip4 + \"|DNS4=\" + __ps_pushedDns4);");
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("function __ps_isCatchAll(addr, maskLen) {");
@@ -1278,6 +1401,7 @@ public static class VpnRoutingService
         sb.AppendLine("    if (__ps_merged.length === 0 && __ps_ip4) {");
         sb.AppendLine("        __ps_addRoute(__ps_ip4, \"255.255.255.255\", \"32\");");
         sb.AppendLine("    }");
+        sb.AppendLine("    __ps_splitCount = __ps_merged.length;");
         sb.AppendLine("    if (__ps_merged.length > 0) {");
         sb.AppendLine("        __ps_env(\"CISCO_SPLIT_INC\") = String(__ps_merged.length);");
         sb.AppendLine("        for (var __ps_k = 0; __ps_k < __ps_merged.length; __ps_k++) {");
@@ -1302,10 +1426,12 @@ public static class VpnRoutingService
         sb.AppendLine("    if (!code || code === 0) {");
         sb.AppendLine("        throw __ps_quitSentinel;");
         sb.AppendLine("    }");
+        sb.AppendLine("    __ps_reportError(\"Base vpnc-script exited with code \" + code);");
         sb.AppendLine("    WScript.Quit(code);");
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("if (__ps_baseScript && __ps_fso.FileExists(__ps_baseScript)) {");
+        sb.AppendLine("    __ps_baseFound = true;");
         sb.AppendLine("    var __ps_stream = __ps_fso.OpenTextFile(__ps_baseScript, 1, false);");
         sb.AppendLine("    var __ps_code = __ps_stream.ReadAll();");
         sb.AppendLine("    __ps_stream.Close();");
@@ -1317,7 +1443,8 @@ public static class VpnRoutingService
         sb.AppendLine("        eval(__ps_code);");
         sb.AppendLine("    } catch (__ps_err) {");
         sb.AppendLine("        if (__ps_err !== __ps_quitSentinel) {");
-        sb.AppendLine("            throw __ps_err;");
+        sb.AppendLine("            __ps_reportError((__ps_err && __ps_err.message) ? __ps_err.message : String(__ps_err));");
+        sb.AppendLine("            WScript.Quit(1);");
         sb.AppendLine("        }");
         sb.AppendLine("    }");
         sb.AppendLine("} else {");
@@ -1341,8 +1468,8 @@ public static class VpnRoutingService
         sb.AppendLine("                var __ps_rm = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_r + \"_MASK\");");
         sb.AppendLine("                var __ps_rl = __ps_env(\"CISCO_SPLIT_INC_\" + __ps_r + \"_MASKLEN\");");
         sb.AppendLine("                if (__ps_ra && __ps_rl) {");
-        sb.AppendLine("                    __ps_run(\"netsh interface ipv4 add route \" + __ps_ra + \"/\" + __ps_rl + \" interface=\\\"\" + __ps_idx + \"\\\" nexthop=\" + __ps_ip + \" store=active\");");
-        sb.AppendLine("                    if (__ps_rm) {");
+        sb.AppendLine("                    var __ps_rrc = __ps_run(\"netsh interface ipv4 add route \" + __ps_ra + \"/\" + __ps_rl + \" interface=\\\"\" + __ps_idx + \"\\\" nexthop=0.0.0.0 store=active\");");
+        sb.AppendLine("                    if (__ps_rrc !== 0 && __ps_rm) {");
         sb.AppendLine("                        __ps_run(\"route add \" + __ps_ra + \" mask \" + __ps_rm + \" \" + __ps_ip + \" if \" + __ps_idx);");
         sb.AppendLine("                    }");
         sb.AppendLine("                }");
@@ -1358,21 +1485,24 @@ public static class VpnRoutingService
         sb.AppendLine("var __ps_publicDns = { \"0.0.0.0\": 1, \"8.8.8.8\": 1, \"8.8.4.4\": 1, \"1.1.1.1\": 1, \"1.0.0.1\": 1, \"223.5.5.5\": 1, \"223.6.6.6\": 1, \"119.29.29.29\": 1, \"114.114.114.114\": 1 };");
         sb.AppendLine("function __ps_parsePushedDns() {");
         sb.AppendLine("    var out = [];");
-        sb.AppendLine("    if (!__ps_pushedDns4) { return out; }");
-        sb.AppendLine("    var parts = __ps_pushedDns4.split(/[\\s,;]+/);");
-        sb.AppendLine("    for (var i = 0; i < parts.length; i++) {");
-        sb.AppendLine("        var ip = parts[i];");
-        sb.AppendLine("        if (!ip || __ps_publicDns[ip] || ip.indexOf(\"127.\") === 0) { continue; }");
-        sb.AppendLine("        if (/^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$/.test(ip)) { out.push(ip); }");
+        sb.AppendLine("    var seen = {};");
+        sb.AppendLine("    function addIp(ip) {");
+        sb.AppendLine("        if (!ip || seen[ip] || __ps_publicDns[ip] || ip.indexOf(\"127.\") === 0) { return; }");
+        sb.AppendLine("        if (/^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$/.test(ip)) { seen[ip] = true; out.push(ip); }");
         sb.AppendLine("    }");
+        sb.AppendLine("    if (__ps_pushedDns4) {");
+        sb.AppendLine("        var parts = __ps_pushedDns4.split(/[\\s,;]+/);");
+        sb.AppendLine("        for (var i = 0; i < parts.length; i++) { addIp(parts[i]); }");
+        sb.AppendLine("    }");
+        sb.AppendLine("    for (var j = 0; j < __ps_cfgDns.length; j++) { addIp(__ps_cfgDns[j]); }");
         sb.AppendLine("    return out;");
         sb.AppendLine("}");
         sb.AppendLine("if (__ps_splitOnly && (__ps_reason === \"connect\" || __ps_reason === \"reconnect\") && __ps_routeIf) {");
-        sb.AppendLine("    var __ps_rc = __ps_run(\"netsh interface ipv4 add route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=0.0.0.0 metric=9000 store=active\");");
-        sb.AppendLine("    if (__ps_rc !== 0 && __ps_ip4) {");
-        sb.AppendLine("        __ps_rc = __ps_run(\"netsh interface ipv4 add route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=\" + __ps_ip4 + \" metric=9000 store=active\");");
-        sb.AppendLine("        if (__ps_rc !== 0) {");
-        sb.AppendLine("            __ps_run(\"route add 0.0.0.0 mask 0.0.0.0 \" + __ps_ip4 + \" metric 9000 if \" + __ps_routeIf);");
+        sb.AppendLine("    __ps_defRouteRc = __ps_run(\"netsh interface ipv4 add route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=0.0.0.0 metric=9000 store=active\");");
+        sb.AppendLine("    if (__ps_defRouteRc !== 0 && __ps_ip4) {");
+        sb.AppendLine("        __ps_defRouteRc = __ps_run(\"netsh interface ipv4 add route 0.0.0.0/0 interface=\\\"\" + __ps_routeIf + \"\\\" nexthop=\" + __ps_ip4 + \" metric=9000 store=active\");");
+        sb.AppendLine("        if (__ps_defRouteRc !== 0) {");
+        sb.AppendLine("            __ps_defRouteRc = __ps_run(\"route add 0.0.0.0 mask 0.0.0.0 \" + __ps_ip4 + \" metric 9000 if \" + __ps_routeIf);");
         sb.AppendLine("        }");
         sb.AppendLine("    }");
         sb.AppendLine("    var __ps_dnsList = __ps_parsePushedDns();");
@@ -1394,7 +1524,11 @@ public static class VpnRoutingService
         sb.AppendLine("    }");
         sb.AppendLine("}");
         sb.AppendLine("if (__ps_reason === \"connect\" || __ps_reason === \"reconnect\") {");
+        sb.AppendLine("    var __ps_finalMeta = __ps_buildMetaLine();");
+        sb.AppendLine($"    __ps_writeMeta([__ps_finalMeta, \"{OpenConnectRuntimeReadyMarker}\"]);");
         sb.AppendLine($"    WScript.Echo(\"{OpenConnectRuntimeReadyMarker}\");");
+        sb.AppendLine("} else if (__ps_reason === \"disconnect\") {");
+        sb.AppendLine("    __ps_deleteMeta();");
         sb.AppendLine("}");
         sb.AppendLine("WScript.Quit(0);");
         sb.AppendLine("]]></script>");
@@ -1499,11 +1633,39 @@ public static class VpnRoutingService
 
     private static string EscapeJsString(string value)
     {
-        return (value ?? string.Empty)
-            .Replace("\\", "\\\\", StringComparison.Ordinal)
-            .Replace("\"", "\\\"", StringComparison.Ordinal)
-            .Replace("\r", string.Empty, StringComparison.Ordinal)
-            .Replace("\n", string.Empty, StringComparison.Ordinal);
+        if (string.IsNullOrEmpty(value))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(value.Length);
+        foreach (var ch in value)
+        {
+            switch (ch)
+            {
+                case '\\':
+                    sb.Append("\\\\");
+                    break;
+                case '"':
+                    sb.Append("\\\"");
+                    break;
+                case '\r':
+                case '\n':
+                    break;
+                default:
+                    if (ch > 127)
+                    {
+                        sb.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                    }
+                    else
+                    {
+                        sb.Append(ch);
+                    }
+                    break;
+            }
+        }
+
+        return sb.ToString();
     }
 
     public static List<string> BuildOpenVpnArguments(VpnProfile profile, VpnRoutingPolicy policy, string? authUserPassFile = null)
