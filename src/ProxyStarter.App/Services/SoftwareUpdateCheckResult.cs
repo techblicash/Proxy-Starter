@@ -2,6 +2,7 @@ namespace ProxyStarter.App.Services;
 
 public enum SoftwareUpdateStatus
 {
+    UpdateAvailable,
     UpdateReady,
     NoUpdate,
     PendingRestart,

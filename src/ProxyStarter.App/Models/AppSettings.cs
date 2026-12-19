@@ -22,6 +22,9 @@ public sealed class AppSettings
     public bool AutoStart { get; set; } = false;
     public bool AutoStartCore { get; set; } = true;
     public bool HideToTrayOnWindowsStartup { get; set; }
+    public bool AutoCheckUpdates { get; set; } = true;
+    public int AutoCheckUpdateIntervalHours { get; set; } = 24;
+    public System.DateTimeOffset? LastUpdateCheckUtc { get; set; }
     public string UpdateFeedUrl { get; set; } = global::ProxyStarter.App.Services.SoftwareUpdateDefaults.FeedUrl;
     public string Theme { get; set; } = "Light";
 

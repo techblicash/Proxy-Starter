@@ -32,9 +32,14 @@ public partial class MainWindow : FluentWindow
     private readonly IDialogService _dialogService;
     private readonly AppSettingsStore _settingsStore;
     private readonly ProxyCatalogStore _proxyCatalogStore;
+    private readonly SoftwareAutoUpdateService _softwareAutoUpdateService;
+    private readonly SoftwareUpdateService _softwareUpdateService;
+    private readonly VpnController _vpnController;
 
     private Forms.NotifyIcon? _notifyIcon;
     private Views.TrayMenuWindow? _trayMenuWindow;
+    private SoftwareUpdateCheckResult? _pendingAutoUpdatePrompt;
+    private bool _isHandlingAutoUpdatePrompt;
 
     public MainWindow(
         MainWindowViewModel viewModel,
@@ -44,7 +49,10 @@ public partial class MainWindow : FluentWindow
         CoreController coreController,
         IDialogService dialogService,
         AppSettingsStore settingsStore,
-        ProxyCatalogStore proxyCatalogStore)
+        ProxyCatalogStore proxyCatalogStore,
+        SoftwareAutoUpdateService softwareAutoUpdateService,
+        SoftwareUpdateService softwareUpdateService,
+        VpnController vpnController)
     {
         _viewModel = viewModel;
         _navigationService = navigationService;
@@ -53,6 +61,9 @@ public partial class MainWindow : FluentWindow
         _dialogService = dialogService;
         _settingsStore = settingsStore;
         _proxyCatalogStore = proxyCatalogStore;
+        _softwareAutoUpdateService = softwareAutoUpdateService;
+        _softwareUpdateService = softwareUpdateService;
+        _vpnController = vpnController;
 
         InitializeComponent();
         DataContext = _viewModel;
@@ -64,10 +75,12 @@ public partial class MainWindow : FluentWindow
         InitializePaneBackdropSync();
         InitializeTrayIcon();
         InitializeLocalization();
+        InitializeAutoUpdateNotifications();
 
         Loaded += OnLoaded;
         Closing += OnClosing;
         StateChanged += OnStateChanged;
+        IsVisibleChanged += OnIsVisibleChanged;
         PreviewMouseLeftButtonDown += OnPreviewMouseLeftButtonDown;
         PreviewMouseRightButtonUp += OnPreviewMouseRightButtonUp;
 
@@ -432,9 +445,164 @@ public partial class MainWindow : FluentWindow
             }
         };
 
+        _notifyIcon.BalloonTipClicked += (_, _) =>
+        {
+            Dispatch(() =>
+            {
+                _viewModel.ShowWindowCommand.Execute(null);
+                TryFlushPendingAutoUpdatePrompt();
+            });
+        };
+
         if (Application.Current is not null)
         {
             Application.Current.Exit += (_, _) => DisposeTrayIcon();
+        }
+    }
+
+    private void InitializeAutoUpdateNotifications()
+    {
+        _softwareAutoUpdateService.UpdateDetected += (_, result) =>
+        {
+            Dispatch(() => OnAutoUpdateDetected(result));
+        };
+    }
+
+    private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (IsVisible && WindowState != WindowState.Minimized)
+        {
+            TryFlushPendingAutoUpdatePrompt();
+        }
+    }
+
+    private void OnAutoUpdateDetected(SoftwareUpdateCheckResult result)
+    {
+        if (_softwareAutoUpdateService.IsVersionDismissed(result.AvailableVersion))
+        {
+            return;
+        }
+
+        if (IsVisible && WindowState != WindowState.Minimized)
+        {
+            _ = PromptAutoUpdateAsync(result);
+            return;
+        }
+
+        _pendingAutoUpdatePrompt = result;
+
+        try
+        {
+            if (_notifyIcon is not null)
+            {
+                var version = string.IsNullOrWhiteSpace(result.AvailableVersion) ? "latest" : result.AvailableVersion;
+                var title = _localizationService.GetString("Text_UpdateBalloonTitle", "Proxy Starter Update Available");
+                var bodyFormat = _localizationService.GetString("Text_UpdateBalloonBody", "Version {0} is available. Click here to update.");
+                _notifyIcon.ShowBalloonTip(5000, title, string.Format(bodyFormat, version), Forms.ToolTipIcon.Info);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void TryFlushPendingAutoUpdatePrompt()
+    {
+        var pending = _pendingAutoUpdatePrompt;
+        if (pending is null || _isHandlingAutoUpdatePrompt)
+        {
+            return;
+        }
+
+        _pendingAutoUpdatePrompt = null;
+        _ = PromptAutoUpdateAsync(pending);
+    }
+
+    private async System.Threading.Tasks.Task PromptAutoUpdateAsync(SoftwareUpdateCheckResult result)
+    {
+        if (_isHandlingAutoUpdatePrompt || _softwareAutoUpdateService.IsVersionDismissed(result.AvailableVersion))
+        {
+            return;
+        }
+
+        _isHandlingAutoUpdatePrompt = true;
+        try
+        {
+            var version = string.IsNullOrWhiteSpace(result.AvailableVersion) ? "latest" : result.AvailableVersion;
+            string title;
+            string body;
+
+            if (result.Status == SoftwareUpdateStatus.PendingRestart)
+            {
+                title = _localizationService.GetString("Text_UpdateReadyTitle", "Update Ready");
+                var bodyFormat = _localizationService.GetString(
+                    "Text_UpdateReadyBody",
+                    "Proxy Starter {0} is downloaded and ready. Restart now to apply the update?");
+                body = string.Format(bodyFormat, version);
+            }
+            else
+            {
+                title = _localizationService.GetString("Text_UpdateAvailableTitle", "New Version Available");
+                var bodyFormat = _localizationService.GetString(
+                    "Text_UpdateAvailableBody",
+                    "Proxy Starter {0} is available (current: {1}). Download and restart now to update?");
+                body = string.Format(bodyFormat, version, result.CurrentVersion);
+            }
+
+            var confirmed = await _dialogService.ShowConfirmAsync(title, body);
+            if (!confirmed)
+            {
+                _softwareAutoUpdateService.MarkVersionDismissed(result.AvailableVersion);
+                return;
+            }
+
+            if (result.Status != SoftwareUpdateStatus.PendingRestart)
+            {
+                try
+                {
+                    _navigationService.Navigate(typeof(Views.SettingsPage));
+                }
+                catch
+                {
+                }
+
+                var prepared = await _softwareUpdateService.CheckAndPrepareUpdateAsync(_settingsStore.Settings.UpdateFeedUrl);
+                if (prepared.Status is not (SoftwareUpdateStatus.UpdateReady or SoftwareUpdateStatus.PendingRestart))
+                {
+                    return;
+                }
+            }
+
+            await StopActiveServicesBeforeUpdateRestartAsync();
+            _softwareUpdateService.ApplyPreparedUpdateAndRestart();
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "MainWindow: Apply auto-detected update");
+            await _dialogService.ShowErrorAsync(DialogError.UpdateCheck, ex.Message);
+        }
+        finally
+        {
+            _isHandlingAutoUpdatePrompt = false;
+        }
+    }
+
+    private async System.Threading.Tasks.Task StopActiveServicesBeforeUpdateRestartAsync()
+    {
+        try
+        {
+            await _vpnController.DisconnectAsync();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            await _coreController.StopAsync();
+        }
+        catch
+        {
         }
     }
 

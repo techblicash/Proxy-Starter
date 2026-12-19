@@ -25,7 +25,9 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
     private readonly CoreDownloadService _coreDownloadService;
     private readonly SoftwareUpdateService _softwareUpdateService;
     private readonly MainWindowViewModel _mainWindowViewModel;
+    private readonly VpnController? _vpnController;
     private bool _isLoading;
+    private bool _isSubscribed;
 
     [ObservableProperty]
     private string _coreType = string.Empty;
@@ -76,6 +78,12 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
     private bool _hideToTrayOnWindowsStartup;
 
     [ObservableProperty]
+    private bool _autoCheckUpdates = true;
+
+    [ObservableProperty]
+    private int _autoCheckUpdateIntervalHours = 24;
+
+    [ObservableProperty]
     private string _updateFeedUrl = string.Empty;
 
     [ObservableProperty]
@@ -120,6 +128,10 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
     [ObservableProperty]
     private string _coreDownloadStatus = string.Empty;
 
+    public sealed record UpdateIntervalOption(int Hours, string Label);
+
+    public ObservableCollection<UpdateIntervalOption> UpdateIntervalOptions { get; } = new();
+
     public ObservableCollection<CoreDefinition> CoreTypes { get; } = new(CoreCatalog.All);
 
     public ObservableCollection<string> LogLevels { get; } = new()
@@ -154,7 +166,8 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
         IDialogService dialogService,
         CoreDownloadService coreDownloadService,
         SoftwareUpdateService softwareUpdateService,
-        MainWindowViewModel mainWindowViewModel)
+        MainWindowViewModel mainWindowViewModel,
+        VpnController? vpnController = null)
     {
         _settingsStore = settingsStore;
         _logService = logService;
@@ -167,17 +180,82 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
         _coreDownloadService = coreDownloadService;
         _softwareUpdateService = softwareUpdateService;
         _mainWindowViewModel = mainWindowViewModel;
+        _vpnController = vpnController;
 
+        RefreshUpdateIntervalOptions();
         LoadFromSettingsStore();
     }
 
     public void OnPageActivated()
     {
+        if (!_isSubscribed)
+        {
+            _softwareUpdateService.StatusChanged += OnSoftwareUpdateStatusChanged;
+            _localizationService.LanguageChanged += OnLanguageChanged;
+            _isSubscribed = true;
+        }
+
+        RefreshUpdateIntervalOptions();
         LoadFromSettingsStore();
     }
 
     public void OnPageDeactivated()
     {
+        if (_isSubscribed)
+        {
+            _softwareUpdateService.StatusChanged -= OnSoftwareUpdateStatusChanged;
+            _localizationService.LanguageChanged -= OnLanguageChanged;
+            _isSubscribed = false;
+        }
+    }
+
+    private void OnSoftwareUpdateStatusChanged(object? sender, string status)
+    {
+        SetSoftwareUpdateStatus(status);
+    }
+
+    private void OnLanguageChanged(object? sender, EventArgs e)
+    {
+        if (Application.Current is null)
+        {
+            RefreshUpdateIntervalOptions();
+            return;
+        }
+
+        Application.Current.Dispatcher.BeginInvoke(RefreshUpdateIntervalOptions);
+    }
+
+    private void RefreshUpdateIntervalOptions()
+    {
+        var current = AutoCheckUpdateIntervalHours;
+        var options = new[]
+        {
+            new UpdateIntervalOption(6, _localizationService.GetString("Text_UpdateInterval6Hours", "Every 6 hours")),
+            new UpdateIntervalOption(12, _localizationService.GetString("Text_UpdateInterval12Hours", "Every 12 hours")),
+            new UpdateIntervalOption(24, _localizationService.GetString("Text_UpdateInterval24Hours", "Every 24 hours")),
+            new UpdateIntervalOption(72, _localizationService.GetString("Text_UpdateInterval72Hours", "Every 3 days")),
+            new UpdateIntervalOption(168, _localizationService.GetString("Text_UpdateInterval168Hours", "Every 7 days"))
+        };
+
+        UpdateIntervalOptions.Clear();
+        foreach (var option in options)
+        {
+            UpdateIntervalOptions.Add(option);
+        }
+
+        AutoCheckUpdateIntervalHours = NormalizeSupportedIntervalHours(current);
+    }
+
+    private static int NormalizeSupportedIntervalHours(int hours)
+    {
+        return hours switch
+        {
+            <= 6 => 6,
+            <= 12 => 12,
+            <= 24 => 24,
+            <= 72 => 72,
+            _ => 168
+        };
     }
 
     private void LoadFromSettingsStore()
@@ -203,9 +281,15 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
             AutoStart = _autoStartService.IsEnabled();
             AutoStartCore = settings.AutoStartCore;
             HideToTrayOnWindowsStartup = settings.HideToTrayOnWindowsStartup;
+            AutoCheckUpdates = settings.AutoCheckUpdates;
+            AutoCheckUpdateIntervalHours = NormalizeSupportedIntervalHours(settings.AutoCheckUpdateIntervalHours);
             UpdateFeedUrl = settings.UpdateFeedUrl ?? string.Empty;
             CurrentVersion = _softwareUpdateService.CurrentVersion;
-            if (string.IsNullOrWhiteSpace(SoftwareUpdateStatus))
+            if (!string.IsNullOrWhiteSpace(_softwareUpdateService.LastStatusMessage))
+            {
+                SoftwareUpdateStatus = _softwareUpdateService.LastStatusMessage;
+            }
+            else if (string.IsNullOrWhiteSpace(SoftwareUpdateStatus))
             {
                 SoftwareUpdateStatus = $"Current version: {CurrentVersion}";
             }
@@ -284,6 +368,8 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
             settings.AutoStart = AutoStart;
             settings.AutoStartCore = AutoStartCore;
             settings.HideToTrayOnWindowsStartup = HideToTrayOnWindowsStartup;
+            settings.AutoCheckUpdates = AutoCheckUpdates;
+            settings.AutoCheckUpdateIntervalHours = NormalizeSupportedIntervalHours(AutoCheckUpdateIntervalHours);
             settings.UpdateFeedUrl = UpdateFeedUrl ?? string.Empty;
             settings.Theme = Theme;
             settings.PaneAcrylicOpacity = Math.Clamp(PaneAcrylicOpacity, 0, 255);
@@ -433,6 +519,13 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
                 UpdateFeedUrl,
                 progress => SetSoftwareUpdateStatus($"Downloading update... {progress}%"));
 
+            if (result.Status is ProxyStarter.App.Services.SoftwareUpdateStatus.NoUpdate
+                or ProxyStarter.App.Services.SoftwareUpdateStatus.UpdateReady
+                or ProxyStarter.App.Services.SoftwareUpdateStatus.PendingRestart)
+            {
+                _settingsStore.RecordLastUpdateCheckUtc(DateTimeOffset.UtcNow);
+            }
+
             CurrentVersion = result.CurrentVersion;
             SetSoftwareUpdateStatus(result.AvailableVersion is null
                 ? result.Message
@@ -455,11 +548,24 @@ public partial class SettingsViewModel : ObservableObject, IPageLifecycleAware
                         ? "the downloaded update"
                         : $"version {result.AvailableVersion}";
                     var restart = await _dialogService.ShowConfirmAsync(
-                        "Update Ready",
-                        $"{versionText} is ready. Restart Proxy Starter now to apply it?");
+                        _localizationService.GetString("Text_UpdateReadyTitle", "Update Ready"),
+                        string.Format(
+                            _localizationService.GetString("Text_UpdateReadyBody", "{0} is ready. Restart Proxy Starter now to apply it?"),
+                            versionText));
                     if (!restart)
                     {
                         return;
+                    }
+
+                    if (_vpnController is not null)
+                    {
+                        try
+                        {
+                            await _vpnController.DisconnectAsync();
+                        }
+                        catch
+                        {
+                        }
                     }
 
                     try

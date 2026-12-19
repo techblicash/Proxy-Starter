@@ -448,6 +448,37 @@
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel>
+                                                <TextBlock Text="{DynamicResource Text_AutoCheckUpdates}" Style="{StaticResource SettingsItemTitleStyle}" />
+                                                <TextBlock Text="{DynamicResource Text_AutoCheckUpdatesHint}" Style="{StaticResource SettingsItemHintStyle}" />
+                                            </StackPanel>
+                                            <CheckBox Grid.Column="1" IsChecked="{Binding AutoCheckUpdates}" VerticalAlignment="Center" />
+                                        </Grid>
+
+                                        <Grid Style="{StaticResource SettingsRowStyle}">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel>
+                                                <TextBlock Text="{DynamicResource Text_AutoCheckUpdateInterval}" Style="{StaticResource SettingsItemTitleStyle}" />
+                                                <TextBlock Text="{DynamicResource Text_AutoCheckUpdateIntervalHint}" Style="{StaticResource SettingsItemHintStyle}" />
+                                            </StackPanel>
+                                            <ComboBox Grid.Column="1"
+                                                      Width="180"
+                                                      IsEnabled="{Binding AutoCheckUpdates}"
+                                                      ItemsSource="{Binding UpdateIntervalOptions}"
+                                                      DisplayMemberPath="Label"
+                                                      SelectedValuePath="Hours"
+                                                      SelectedValue="{Binding AutoCheckUpdateIntervalHours, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                      Style="{StaticResource CrispComboBoxStyle}" />
+                                        </Grid>
+
+                                        <Grid Style="{StaticResource SettingsRowStyle}">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel>
                                                 <TextBlock Text="{DynamicResource Text_UpdateFeedUrl}" Style="{StaticResource SettingsItemTitleStyle}" />
                                                 <TextBlock Text="{DynamicResource Text_UpdateFeedUrlHint}"
                                                            Style="{StaticResource SettingsItemHintStyle}" />

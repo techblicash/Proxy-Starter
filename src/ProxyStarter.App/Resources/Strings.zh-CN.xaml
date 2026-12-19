@@ -277,4 +277,19 @@
     <sys:String x:Key="Text_VpnDisconnecting">断开中...</sys:String>
     <sys:String x:Key="Text_TrayVpnNoProfile">未配置 VPN（点击前往添加）</sys:String>
     <sys:String x:Key="Text_TrayVpnSwitchProfile">切换 VPN 配置</sys:String>
+    <sys:String x:Key="Text_AutoCheckUpdates">自动检查更新</sys:String>
+    <sys:String x:Key="Text_AutoCheckUpdatesHint">启动时及后台运行期间自动检测 Proxy Starter 新版本</sys:String>
+    <sys:String x:Key="Text_AutoCheckUpdateInterval">自动检查频率</sys:String>
+    <sys:String x:Key="Text_AutoCheckUpdateIntervalHint">后台持续运行时的自动检查更新间隔</sys:String>
+    <sys:String x:Key="Text_UpdateInterval6Hours">每 6 小时</sys:String>
+    <sys:String x:Key="Text_UpdateInterval12Hours">每 12 小时</sys:String>
+    <sys:String x:Key="Text_UpdateInterval24Hours">每 24 小时</sys:String>
+    <sys:String x:Key="Text_UpdateInterval72Hours">每 3 天</sys:String>
+    <sys:String x:Key="Text_UpdateInterval168Hours">每 7 天</sys:String>
+    <sys:String x:Key="Text_UpdateAvailableTitle">发现新版本</sys:String>
+    <sys:String x:Key="Text_UpdateAvailableBody">发现 Proxy Starter {0}（当前版本：{1}）。是否立即下载并重启更新？</sys:String>
+    <sys:String x:Key="Text_UpdateReadyTitle">更新已就绪</sys:String>
+    <sys:String x:Key="Text_UpdateReadyBody">Proxy Starter {0} 已下载完成。是否立即重启以应用更新？</sys:String>
+    <sys:String x:Key="Text_UpdateBalloonTitle">发现 Proxy Starter 新版本</sys:String>
+    <sys:String x:Key="Text_UpdateBalloonBody">新版本 {0} 已发布，点击此通知查看并更新。</sys:String>
 </ResourceDictionary>

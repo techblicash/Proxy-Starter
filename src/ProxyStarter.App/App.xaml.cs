@@ -88,6 +88,7 @@ public partial class App : System.Windows.Application
         services.AddSingleton<ProxyCoreAdapterFactory>();
         services.AddSingleton<CoreDownloadService>();
         services.AddSingleton<SoftwareUpdateService>();
+        services.AddSingleton<SoftwareAutoUpdateService>();
         services.AddSingleton<SystemProxyService>();
         services.AddSingleton<IMihomoProcessService, MihomoProcessService>();
         services.AddSingleton<CoreController>();
@@ -213,6 +214,9 @@ public partial class App : System.Windows.Application
 
             var subscriptionAutoUpdate = _serviceProvider.GetRequiredService<SubscriptionAutoUpdateService>();
             subscriptionAutoUpdate.Start();
+
+            var softwareAutoUpdate = _serviceProvider.GetRequiredService<SoftwareAutoUpdateService>();
+            softwareAutoUpdate.Start();
 
             var logService = _serviceProvider.GetRequiredService<MihomoLogService>();
             logService.Start();

@@ -87,7 +87,18 @@ public sealed class AppSettingsStore
         return Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
     }
 
-    private static AppSettings Normalize(AppSettings settings)
+    public void RecordLastUpdateCheckUtc(DateTimeOffset utcNow)
+    {
+        lock (_sync)
+        {
+            Settings.LastUpdateCheckUtc = utcNow;
+            Settings = Normalize(Settings);
+            var json = JsonSerializer.Serialize(Settings, Options);
+            AtomicFile.WriteAllText(_settingsPath, json);
+        }
+    }
+
+    internal static AppSettings Normalize(AppSettings settings)
     {
         settings.ConfigPath = DefaultIfBlank(settings.ConfigPath, "config.yaml");
         settings.CoreType = NormalizeCoreType(settings.CoreType, settings.CorePath, settings.ConfigPath);
@@ -115,6 +126,9 @@ public sealed class AppSettingsStore
         settings.ContentAcrylicOpacity = Math.Clamp(settings.ContentAcrylicOpacity, 0, 255);
         settings.FontSize = Math.Clamp(settings.FontSize, 10, 24);
         settings.BlockedSites ??= string.Empty;
+        settings.AutoCheckUpdateIntervalHours = settings.AutoCheckUpdateIntervalHours <= 0
+            ? 24
+            : Math.Clamp(settings.AutoCheckUpdateIntervalHours, 1, 168);
         settings.UpdateFeedUrl = DefaultIfBlank(settings.UpdateFeedUrl, SoftwareUpdateDefaults.FeedUrl);
         settings.DownloadLimitKbps = Math.Max(0, settings.DownloadLimitKbps);
         settings.UploadLimitKbps = Math.Max(0, settings.UploadLimitKbps);
