@@ -44,7 +44,7 @@ jobs:
           dotnet publish src/ProxyStarter.App/ProxyStarter.App.csproj `
             -c Release `
             -r win-x64 `
-            --self-contained true `
+            --self-contained false `
             -p:Version=${{ steps.meta.outputs.version }} `
             -p:AssemblyVersion=${{ steps.meta.outputs.version }}.0 `
             -p:FileVersion=${{ steps.meta.outputs.version }}.0 `
@@ -62,6 +62,7 @@ jobs:
             --packDir artifacts/publish `
             --mainExe ProxyStarter.App.exe `
             --runtime win-x64 `
+            --framework net8-x64-desktop `
             --icon src/ProxyStarter.App/ProxyStarter.ico `
             --packTitle "Proxy Starter" `
             --outputDir artifacts/releases

@@ -40,6 +40,7 @@ public partial class MainWindow : FluentWindow
     private Views.TrayMenuWindow? _trayMenuWindow;
     private SoftwareUpdateCheckResult? _pendingAutoUpdatePrompt;
     private bool _isHandlingAutoUpdatePrompt;
+    private System.Threading.CancellationTokenSource? _memoryTrimCts;
 
     public MainWindow(
         MainWindowViewModel viewModel,
@@ -470,9 +471,109 @@ public partial class MainWindow : FluentWindow
 
     private void OnIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
-        if (IsVisible && WindowState != WindowState.Minimized)
+        if (IsVisible)
         {
-            TryFlushPendingAutoUpdatePrompt();
+            CancelPendingMemoryTrim();
+            NotifyActivePageLifecycle(activate: true);
+
+            if (WindowState != WindowState.Minimized)
+            {
+                TryFlushPendingAutoUpdatePrompt();
+            }
+
+            return;
+        }
+
+        NotifyActivePageLifecycle(activate: false);
+        ScheduleTrayMemoryTrim();
+    }
+
+    private void NotifyActivePageLifecycle(bool activate)
+    {
+        try
+        {
+            var activePage = FindCurrentNavigationPage(RootNavigation);
+            if (activePage?.DataContext is IPageLifecycleAware aware)
+            {
+                if (activate)
+                {
+                    aware.OnPageActivated();
+                }
+                else
+                {
+                    aware.OnPageDeactivated();
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static FrameworkElement? FindCurrentNavigationPage(DependencyObject? root)
+    {
+        if (root is null)
+        {
+            return null;
+        }
+
+        if (root is System.Windows.Controls.Frame frame && frame.Content is FrameworkElement content)
+        {
+            return content;
+        }
+
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var found = FindCurrentNavigationPage(VisualTreeHelper.GetChild(root, i));
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    private void ScheduleTrayMemoryTrim()
+    {
+        CancelPendingMemoryTrim();
+        var cts = new System.Threading.CancellationTokenSource();
+        _memoryTrimCts = cts;
+
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            try
+            {
+                await System.Threading.Tasks.Task.Delay(1500, cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested)
+                {
+                    MemoryTrimHelper.TrimProcessMemory();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        });
+    }
+
+    private void CancelPendingMemoryTrim()
+    {
+        var cts = _memoryTrimCts;
+        _memoryTrimCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                cts.Dispose();
+            }
         }
     }
 
@@ -698,6 +799,8 @@ public partial class MainWindow : FluentWindow
 
     private void DisposeTrayIcon()
     {
+        CancelPendingMemoryTrim();
+
         if (_notifyIcon is null)
         {
             return;

@@ -5,8 +5,7 @@
       xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
       xmlns:models="clr-namespace:ProxyStarter.App.Models"
-      mc:Ignorable="d"
-      KeepAlive="True">
+      mc:Ignorable="d">
     <Page.Resources>
         <Style x:Key="NodeTagStyle" TargetType="Border">
             <Setter Property="CornerRadius" Value="6" />
