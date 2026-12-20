@@ -667,4 +667,96 @@ public sealed class VpnFeatureTests
 
         Assert.False(CoreCatalog.IsDefaultPath(@"D:\Custom\my-mihomo.exe"));
     }
+
+    [Fact]
+    public async System.Threading.Tasks.Task VpnController_DisconnectAsync_TerminatesManagedProcessWithoutCrashingOnExitedCallback()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var routingState = new VpnRoutingState();
+        var settingsStore = new AppSettingsStore();
+        var systemProxyService = new SystemProxyService(routingState);
+        var stubProcess = new StubMihomoProcessService();
+        using var logService = new MihomoLogService(settingsStore, stubProcess);
+        using var coreController = new CoreController(
+            stubProcess,
+            settingsStore,
+            new ProxyCoreAdapterFactory(null!, null!),
+            systemProxyService,
+            new MihomoApiClient(null!, settingsStore));
+        using var controller = new VpnController(
+            routingState,
+            coreController,
+            systemProxyService,
+            settingsStore,
+            logService);
+
+        var metaFilePath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"ps-vpn-meta-{Guid.NewGuid():N}.txt");
+        var escapedMetaPath = metaFilePath.Replace("'", "''", StringComparison.Ordinal);
+        var script = $"Set-Content -LiteralPath '{escapedMetaPath}' -Value '{VpnRoutingService.OpenConnectRuntimeReadyMarker}' -Encoding UTF8; Start-Sleep -Seconds 30";
+        var encodedScript = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+
+        object? unhandledException = null;
+        UnhandledExceptionEventHandler onUnhandled = (_, args) => unhandledException = args.ExceptionObject;
+        AppDomain.CurrentDomain.UnhandledException += onUnhandled;
+
+        try
+        {
+            await controller.StartManagedVpnProcessForTestAsync(
+                "powershell.exe",
+                new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedScript },
+                metaFilePath);
+
+            Assert.True(System.IO.File.Exists(metaFilePath), "Test process should have written runtime metadata file before disconnect.");
+
+            await controller.DisconnectAsync();
+            await System.Threading.Tasks.Task.Delay(300);
+
+            Assert.Null(unhandledException);
+            Assert.False(System.IO.File.Exists(metaFilePath), "DisconnectAsync must remove the runtime metadata file.");
+        }
+        finally
+        {
+            AppDomain.CurrentDomain.UnhandledException -= onUnhandled;
+            if (System.IO.File.Exists(metaFilePath))
+            {
+                System.IO.File.Delete(metaFilePath);
+            }
+        }
+    }
+
+    private sealed class StubMihomoProcessService : IMihomoProcessService
+    {
+        public bool IsRunning => false;
+
+        public event EventHandler<string>? LogReceived
+        {
+            add { }
+            remove { }
+        }
+
+        public event EventHandler<bool>? RunningChanged
+        {
+            add { }
+            remove { }
+        }
+
+        public System.Threading.Tasks.Task StartAsync(
+            MihomoLaunchOptions options,
+            System.Threading.CancellationToken cancellationToken = default)
+        {
+            return System.Threading.Tasks.Task.CompletedTask;
+        }
+
+        public System.Threading.Tasks.Task StopAsync(
+            System.Threading.CancellationToken cancellationToken = default)
+        {
+            return System.Threading.Tasks.Task.CompletedTask;
+        }
+
+        public string GetRecentOutput() => string.Empty;
+    }
 }

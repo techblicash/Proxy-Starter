@@ -30,11 +30,13 @@ public sealed class VpnController : IDisposable
     private readonly WindowsJobObject _jobObject = new();
 
     private Process? _vpnProcess;
+    private EventHandler? _vpnProcessExitedHandler;
     private string? _activeRasConnectionName;
     private string? _tempAuthFile;
     private string? _tempSplitScriptFile;
     private string? _tempMetaFile;
     private CancellationTokenSource? _metaPollCts;
+    private Task? _metaPollTask;
     private VpnProfile? _activeProfile;
     private bool _hasAppliedNrpt;
     private bool _disposed;
@@ -537,6 +539,43 @@ public sealed class VpnController : IDisposable
         public bool? BaseScriptFound { get; set; }
     }
 
+    internal async Task StartManagedVpnProcessForTestAsync(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        string? runtimeMetaFilePath,
+        CancellationToken cancellationToken = default)
+    {
+        _tempMetaFile = runtimeMetaFilePath;
+        await StartManagedVpnProcessAsync(
+            executablePath,
+            arguments,
+            Array.Empty<string>(),
+            promptResponder: null,
+            waitForSplitScriptReady: !string.IsNullOrWhiteSpace(runtimeMetaFilePath),
+            runtimeMetaFilePath: runtimeMetaFilePath,
+            onLateRuntimeReady: null,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void SafeCancel(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
     private async Task<VpnRuntimeMetadata> StartManagedVpnProcessAsync(
         string executablePath,
         IReadOnlyList<string> arguments,
@@ -767,26 +806,86 @@ public sealed class VpnController : IDisposable
             }
         }
 
-        var metaPollCts = new CancellationTokenSource();
-        _metaPollCts?.Cancel();
-        _metaPollCts?.Dispose();
-        _metaPollCts = metaPollCts;
-
-        process.Exited += (_, _) =>
+        var previousPollCts = _metaPollCts;
+        var previousPollTask = _metaPollTask;
+        _metaPollCts = null;
+        _metaPollTask = null;
+        if (previousPollCts is not null)
         {
-            metaPollCts.Cancel();
-            exitedTcs.TrySetResult(true);
-            if (ReferenceEquals(_vpnProcess, process))
+            SafeCancel(previousPollCts);
+            if (previousPollTask is not null)
             {
-                EmitLog("WARNING", $"VPN client process exited unexpectedly (code {SafeGetExitCode(process)}).");
-                _ = Task.Run(() => DisconnectAsync(CancellationToken.None));
+                _ = previousPollTask.ContinueWith(
+                    _ =>
+                    {
+                        try
+                        {
+                            previousPollCts.Dispose();
+                        }
+                        catch
+                        {
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+            else
+            {
+                try
+                {
+                    previousPollCts.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        var metaPollCts = new CancellationTokenSource();
+        var metaPollToken = metaPollCts.Token;
+        _metaPollCts = metaPollCts;
+        _metaPollTask = null;
+
+        EventHandler onExited = (_, _) =>
+        {
+            try
+            {
+                SafeCancel(metaPollCts);
+                exitedTcs.TrySetResult(true);
+                if (ReferenceEquals(_vpnProcess, process))
+                {
+                    EmitLog("WARNING", $"VPN client process exited unexpectedly (code {SafeGetExitCode(process)}).");
+                    _ = Task.Run(() => DisconnectAsync(CancellationToken.None));
+                }
+            }
+            catch (Exception ex)
+            {
+                CrashLogger.Log(ex, "VpnController: process.Exited");
             }
         };
 
+        process.Exited += onExited;
+
         if (!process.Start())
         {
-            metaPollCts.Cancel();
-            metaPollCts.Dispose();
+            try
+            {
+                process.Exited -= onExited;
+            }
+            catch
+            {
+            }
+
+            SafeCancel(metaPollCts);
+            try
+            {
+                metaPollCts.Dispose();
+            }
+            catch
+            {
+            }
+
             if (ReferenceEquals(_metaPollCts, metaPollCts))
             {
                 _metaPollCts = null;
@@ -801,11 +900,11 @@ public sealed class VpnController : IDisposable
 
         if (waitForSplitScriptReady && !string.IsNullOrWhiteSpace(runtimeMetaFilePath))
         {
-            _ = Task.Run(() => PollRuntimeMetaFileAsync(
+            _metaPollTask = Task.Run(() => PollRuntimeMetaFileAsync(
                 runtimeMetaFilePath,
                 process,
                 TryHandleRuntimeMarkerLine,
-                metaPollCts.Token));
+                metaPollToken));
         }
 
         Task? stdoutDrainTask = null;
@@ -896,17 +995,31 @@ public sealed class VpnController : IDisposable
         {
             process.OutputDataReceived += (_, e) =>
             {
-                if (!string.IsNullOrWhiteSpace(e.Data))
+                try
                 {
-                    RecordOutputLine("INFO", e.Data);
+                    if (!string.IsNullOrWhiteSpace(e.Data))
+                    {
+                        RecordOutputLine("INFO", e.Data);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    CrashLogger.Log(ex, "VpnController: process output");
                 }
             };
 
             process.ErrorDataReceived += (_, e) =>
             {
-                if (!string.IsNullOrWhiteSpace(e.Data))
+                try
                 {
-                    RecordOutputLine("WARNING", e.Data);
+                    if (!string.IsNullOrWhiteSpace(e.Data))
+                    {
+                        RecordOutputLine("WARNING", e.Data);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    CrashLogger.Log(ex, "VpnController: process output");
                 }
             };
 
@@ -941,6 +1054,7 @@ public sealed class VpnController : IDisposable
         }
 
         _vpnProcess = process;
+        _vpnProcessExitedHandler = onExited;
 
         // Wait until tunnel script writes runtime metadata/ready marker, exits early, script fails, or grace period completes.
         var graceDelayTask = Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
@@ -1190,31 +1304,44 @@ public sealed class VpnController : IDisposable
 
         var pollCts = _metaPollCts;
         _metaPollCts = null;
-        if (pollCts is not null)
+        var pollTask = _metaPollTask;
+        _metaPollTask = null;
+        SafeCancel(pollCts);
+
+        var process = _vpnProcess;
+        _vpnProcess = null;
+        var exitedHandler = _vpnProcessExitedHandler;
+        _vpnProcessExitedHandler = null;
+
+        if (process is not null)
         {
+            if (exitedHandler is not null)
+            {
+                try
+                {
+                    process.Exited -= exitedHandler;
+                }
+                catch
+                {
+                }
+            }
+
             try
             {
-                pollCts.Cancel();
+                process.EnableRaisingEvents = false;
             }
             catch
             {
             }
-            finally
-            {
-                pollCts.Dispose();
-            }
-        }
 
-        if (_vpnProcess is not null)
-        {
-            var process = _vpnProcess;
-            _vpnProcess = null;
             try
             {
                 if (!process.HasExited)
                 {
                     process.Kill(entireProcessTree: true);
-                    await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    waitCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    await process.WaitForExitAsync(waitCts.Token).ConfigureAwait(false);
                 }
             }
             catch
@@ -1223,6 +1350,28 @@ public sealed class VpnController : IDisposable
             finally
             {
                 process.Dispose();
+            }
+        }
+
+        if (pollTask is not null)
+        {
+            try
+            {
+                await Task.WhenAny(pollTask, Task.Delay(500, CancellationToken.None)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        if (pollCts is not null)
+        {
+            try
+            {
+                pollCts.Dispose();
+            }
+            catch
+            {
             }
         }
 

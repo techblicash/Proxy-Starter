@@ -539,14 +539,15 @@ public partial class MainWindow : FluentWindow
     {
         CancelPendingMemoryTrim();
         var cts = new System.Threading.CancellationTokenSource();
+        var token = cts.Token;
         _memoryTrimCts = cts;
 
         _ = System.Threading.Tasks.Task.Run(async () =>
         {
             try
             {
-                await System.Threading.Tasks.Task.Delay(1500, cts.Token).ConfigureAwait(false);
-                if (!cts.IsCancellationRequested)
+                await System.Threading.Tasks.Task.Delay(1500, token).ConfigureAwait(false);
+                if (!token.IsCancellationRequested)
                 {
                     MemoryTrimHelper.TrimProcessMemory();
                 }
