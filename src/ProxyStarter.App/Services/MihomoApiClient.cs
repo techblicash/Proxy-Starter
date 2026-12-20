@@ -133,7 +133,7 @@ public sealed class MihomoApiClient
         try
         {
             using var client = CreateClient();
-            client.Timeout = TimeSpan.FromSeconds(3);
+            client.Timeout = TimeSpan.FromSeconds(5);
             using var response = await client.GetAsync("version", cancellationToken).ConfigureAwait(false);
             return response.IsSuccessStatusCode;
         }
@@ -150,7 +150,7 @@ public sealed class MihomoApiClient
     internal async Task ReloadConfigAsync(string configPath, CancellationToken cancellationToken)
     {
         using var client = CreateClient();
-        client.Timeout = TimeSpan.FromSeconds(20);
+        client.Timeout = TimeSpan.FromSeconds(25);
         var payload = JsonSerializer.Serialize(new { path = Path.GetFullPath(configPath) });
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
         using var response = await client.PutAsync("configs?force=true", content, cancellationToken).ConfigureAwait(false);
@@ -161,50 +161,85 @@ public sealed class MihomoApiClient
         }
     }
 
+    internal Task WaitUntilReadyAsync(
+        CancellationToken cancellationToken,
+        Func<bool>? isProcessRunning = null,
+        Func<string>? getRecentOutput = null)
+    {
+        return WaitUntilReadyAsync(
+            new Uri($"http://127.0.0.1:{_settingsStore.Settings.ApiPort}/"),
+            _settingsStore.Settings.ApiSecret,
+            TimeSpan.FromSeconds(30),
+            cancellationToken,
+            isProcessRunning,
+            getRecentOutput);
+    }
+
     internal async Task WaitUntilReadyAsync(
+        Uri baseAddress,
+        string? secret,
+        TimeSpan readyTimeout,
         CancellationToken cancellationToken,
         Func<bool>? isProcessRunning = null,
         Func<string>? getRecentOutput = null)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        using var client = CreateClient();
-        client.Timeout = TimeSpan.FromSeconds(3);
+        timeout.CancelAfter(readyTimeout);
+        using var client = CreateClient(baseAddress, secret);
+        client.Timeout = Timeout.InfiniteTimeSpan;
         var attempt = 0;
-        while (true)
+
+        try
         {
-            if (isProcessRunning is not null && !isProcessRunning())
+            while (true)
             {
-                var recent = getRecentOutput?.Invoke();
-                var details = string.IsNullOrWhiteSpace(recent)
-                    ? "The proxy core exited unexpectedly before becoming ready."
-                    : $"The proxy core exited unexpectedly before becoming ready.\n\n{recent}";
-                throw new InvalidOperationException(details);
-            }
-
-            try
-            {
-                using var response = await client.GetAsync("version", timeout.Token).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode)
+                if (isProcessRunning is not null && !isProcessRunning())
                 {
-                    return;
+                    var recent = getRecentOutput?.Invoke();
+                    var details = string.IsNullOrWhiteSpace(recent)
+                        ? "The proxy core exited unexpectedly before becoming ready."
+                        : $"The proxy core exited unexpectedly before becoming ready.\n\n{recent}";
+                    throw new InvalidOperationException(details);
                 }
 
-                if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                try
                 {
-                    throw new InvalidOperationException(
-                        $"Core API authentication failed (HTTP {(int)response.StatusCode}). Please verify API Secret.");
+                    using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+                    requestCts.CancelAfter(TimeSpan.FromSeconds(2));
+                    using var response = await client.GetAsync("version", requestCts.Token).ConfigureAwait(false);
+                    if (response.IsSuccessStatusCode)
+                    {
+                        return;
+                    }
+
+                    if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                    {
+                        throw new InvalidOperationException(
+                            $"Core API authentication failed (HTTP {(int)response.StatusCode}). Please verify API Secret.");
+                    }
                 }
+                catch (HttpRequestException)
+                {
+                }
+                catch (OperationCanceledException) when (!timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                }
+
+                attempt++;
+                await Task.Delay(attempt <= 10 ? 50 : 150, timeout.Token).ConfigureAwait(false);
             }
-            catch (HttpRequestException)
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            var recent = getRecentOutput?.Invoke();
+            var seconds = Math.Max(1, (int)Math.Round(readyTimeout.TotalSeconds));
+            var message = $"The proxy core API ({baseAddress}version) did not respond within {seconds}s.";
+            if (!string.IsNullOrWhiteSpace(recent))
             {
-            }
-            catch (TaskCanceledException) when (!timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-            {
+                message += $"\n\n{recent}";
             }
 
-            attempt++;
-            await Task.Delay(attempt <= 10 ? 50 : 150, timeout.Token).ConfigureAwait(false);
+            throw new TimeoutException(message);
         }
     }
 

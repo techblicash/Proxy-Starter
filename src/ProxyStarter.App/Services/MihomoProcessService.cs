@@ -70,6 +70,8 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
                 return;
             }
 
+            TerminateOrphanCoreProcesses(options.CorePath);
+
             var startInfo = new ProcessStartInfo
             {
                 FileName = options.CorePath,
@@ -381,5 +383,44 @@ public sealed class MihomoProcessService : IMihomoProcessService, IDisposable
         }
 
         return args.Trim();
+    }
+
+    private void TerminateOrphanCoreProcesses(string corePath)
+    {
+        try
+        {
+            var fullCorePath = Path.GetFullPath(corePath);
+            var processName = Path.GetFileNameWithoutExtension(fullCorePath);
+            if (string.IsNullOrWhiteSpace(processName))
+            {
+                return;
+            }
+
+            foreach (var candidate in Process.GetProcessesByName(processName))
+            {
+                using (candidate)
+                {
+                    try
+                    {
+                        var candidatePath = candidate.MainModule?.FileName;
+                        if (string.IsNullOrWhiteSpace(candidatePath)
+                            || !string.Equals(Path.GetFullPath(candidatePath), fullCorePath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        EmitLog($"Terminating lingering orphan core process (PID {candidate.Id}) before restart.");
+                        candidate.Kill(entireProcessTree: true);
+                        candidate.WaitForExit(3000);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
     }
 }

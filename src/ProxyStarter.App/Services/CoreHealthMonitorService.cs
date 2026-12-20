@@ -12,8 +12,9 @@ namespace ProxyStarter.App.Services;
 public sealed class CoreHealthMonitorService : IDisposable
 {
     private static readonly TimeSpan ProbeInterval = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan StartupGracePeriod = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RestartCooldown = TimeSpan.FromMinutes(2);
-    private const int FailureThreshold = 3;
+    private const int FailureThreshold = 4;
 
     private readonly CoreController _coreController;
     private readonly MihomoApiClient _apiClient;
@@ -25,6 +26,7 @@ public sealed class CoreHealthMonitorService : IDisposable
     private volatile bool _disposed;
     private int _tickInProgress;
     private int _consecutiveFailures;
+    private DateTimeOffset _lastCoreRunningChangeAt = DateTimeOffset.MinValue;
     private DateTimeOffset _lastRestartAt = DateTimeOffset.MinValue;
 
     public CoreHealthMonitorService(CoreController coreController, MihomoApiClient apiClient)
@@ -32,6 +34,7 @@ public sealed class CoreHealthMonitorService : IDisposable
         _coreController = coreController;
         _apiClient = apiClient;
         _timer = new System.Threading.Timer(OnTick);
+        _coreController.RunningChanged += OnCoreRunningChanged;
     }
 
     public void Start()
@@ -45,7 +48,7 @@ public sealed class CoreHealthMonitorService : IDisposable
 
             _isRunning = true;
             _cts = new CancellationTokenSource();
-            _timer.Change(TimeSpan.FromSeconds(15), ProbeInterval);
+            _timer.Change(TimeSpan.FromSeconds(20), ProbeInterval);
         }
     }
 
@@ -61,6 +64,8 @@ public sealed class CoreHealthMonitorService : IDisposable
 
     public void Dispose()
     {
+        _coreController.RunningChanged -= OnCoreRunningChanged;
+
         lock (_sync)
         {
             if (_disposed)
@@ -79,6 +84,15 @@ public sealed class CoreHealthMonitorService : IDisposable
         _restartGate.Dispose();
     }
 
+    private void OnCoreRunningChanged(object? sender, bool isRunning)
+    {
+        Interlocked.Exchange(ref _consecutiveFailures, 0);
+        lock (_sync)
+        {
+            _lastCoreRunningChangeAt = DateTimeOffset.UtcNow;
+        }
+    }
+
     private void OnTick(object? state)
     {
         _ = OnTickAsync();
@@ -92,6 +106,7 @@ public sealed class CoreHealthMonitorService : IDisposable
         }
 
         CancellationToken token;
+        DateTimeOffset lastChangeAt;
         lock (_sync)
         {
             if (!_isRunning || _disposed || _cts is null)
@@ -101,24 +116,37 @@ public sealed class CoreHealthMonitorService : IDisposable
             }
 
             token = _cts.Token;
+            lastChangeAt = _lastCoreRunningChangeAt;
         }
 
         try
         {
             if (!_coreController.IsRunning)
             {
-                _consecutiveFailures = 0;
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
+                return;
+            }
+
+            // Never probe or count failures while Start/Stop/Reload (e.g. VPN coexistence reload) is in progress,
+            // or during the startup grace period right after the core starts.
+            if (_coreController.IsTransitioning || DateTimeOffset.UtcNow - lastChangeAt < StartupGracePeriod)
+            {
                 return;
             }
 
             if (await _apiClient.IsAliveAsync(token).ConfigureAwait(false))
             {
-                _consecutiveFailures = 0;
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
                 return;
             }
 
-            _consecutiveFailures++;
-            if (_consecutiveFailures < FailureThreshold)
+            if (_coreController.IsTransitioning || !_coreController.IsRunning)
+            {
+                return;
+            }
+
+            var failures = Interlocked.Increment(ref _consecutiveFailures);
+            if (failures < FailureThreshold)
             {
                 return;
             }
@@ -128,7 +156,7 @@ public sealed class CoreHealthMonitorService : IDisposable
                 return;
             }
 
-            await RestartCoreAsync(token).ConfigureAwait(false);
+            await RestartCoreAsync(failures, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -146,26 +174,26 @@ public sealed class CoreHealthMonitorService : IDisposable
         }
     }
 
-    private async Task RestartCoreAsync(CancellationToken cancellationToken)
+    private async Task RestartCoreAsync(int failures, CancellationToken cancellationToken)
     {
         await _restartGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!_coreController.IsRunning)
+            if (!_coreController.IsRunning || _coreController.IsTransitioning)
             {
-                _consecutiveFailures = 0;
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
                 return;
             }
 
             _lastRestartAt = DateTimeOffset.UtcNow;
             CrashLogger.Log(
-                new InvalidOperationException($"Core API health check failed {_consecutiveFailures} consecutive times; restarting core."),
+                new InvalidOperationException($"Core API health check failed {failures} consecutive times; restarting core."),
                 "CoreHealthMonitorService: Restart core");
 
             await _coreController.StopAsync(cancellationToken).ConfigureAwait(false);
             await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
             await _coreController.StartAsync(cancellationToken).ConfigureAwait(false);
-            _consecutiveFailures = 0;
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
         }
         finally
         {

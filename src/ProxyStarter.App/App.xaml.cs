@@ -39,9 +39,12 @@ public partial class App : System.Windows.Application
         {
             client.Timeout = TimeSpan.FromSeconds(10);
         })
-        .ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.HttpClientHandler
+        .ConfigurePrimaryHttpMessageHandler(() => new System.Net.Http.SocketsHttpHandler
         {
-            UseProxy = false
+            UseProxy = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30),
+            ConnectTimeout = TimeSpan.FromSeconds(3)
         });
         services.AddHttpClient("SubscriptionDirect")
             .ConfigureHttpClient(client =>

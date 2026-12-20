@@ -165,4 +165,45 @@ public sealed class ConfigAndNetworkTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public async System.Threading.Tasks.Task MihomoApiClient_WaitUntilReadyAsync_ThrowsDescriptiveTimeoutExceptionInsteadOfTaskCanceled()
+    {
+        using var handler = new AlwaysRefusedHandler();
+        var factory = new StubHttpClientFactory(handler);
+        var client = new MihomoApiClient(factory, new AppSettingsStore());
+
+        var ex = await Assert.ThrowsAsync<TimeoutException>(() => client.WaitUntilReadyAsync(
+            new Uri("http://127.0.0.1:19099/"),
+            secret: null,
+            readyTimeout: TimeSpan.FromMilliseconds(250),
+            cancellationToken: System.Threading.CancellationToken.None,
+            isProcessRunning: () => true,
+            getRecentOutput: () => "level=warning msg=\"loading rule-provider\""));
+
+        Assert.Contains("http://127.0.0.1:19099/version", ex.Message);
+        Assert.Contains("loading rule-provider", ex.Message);
+    }
+
+    private sealed class AlwaysRefusedHandler : System.Net.Http.HttpMessageHandler
+    {
+        protected override System.Threading.Tasks.Task<System.Net.Http.HttpResponseMessage> SendAsync(
+            System.Net.Http.HttpRequestMessage request,
+            System.Threading.CancellationToken cancellationToken)
+        {
+            throw new System.Net.Http.HttpRequestException("Connection refused");
+        }
+    }
+
+    private sealed class StubHttpClientFactory : System.Net.Http.IHttpClientFactory
+    {
+        private readonly System.Net.Http.HttpMessageHandler _handler;
+
+        public StubHttpClientFactory(System.Net.Http.HttpMessageHandler handler)
+        {
+            _handler = handler;
+        }
+
+        public System.Net.Http.HttpClient CreateClient(string name) => new(_handler, disposeHandler: false);
+    }
 }

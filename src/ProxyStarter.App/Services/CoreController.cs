@@ -32,6 +32,7 @@ public sealed class CoreController : IDisposable
     }
 
     public bool IsRunning => _processService.IsRunning;
+    public bool IsTransitioning => _gate.CurrentCount == 0;
     public string? ActiveNodeName { get; private set; }
 
     public event EventHandler<bool>? RunningChanged;
