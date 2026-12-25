@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Text;
 using ProxyStarter.App.Models;
 using ProxyStarter.App.Services;
@@ -183,6 +185,55 @@ public sealed class ConfigAndNetworkTests
 
         Assert.Contains("http://127.0.0.1:19099/version", ex.Message);
         Assert.Contains("loading rule-provider", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task IsAliveAsync_ApiUnavailable_ChecksLocalProxyProtocol(bool socks, bool replies)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var settings = new AppSettingsStore();
+        settings.Settings.MixedPort = socks ? port : 0;
+        settings.Settings.SocksPort = 0;
+        settings.Settings.HttpPort = socks ? 0 : port;
+        using var handler = new AlwaysRefusedHandler();
+        var api = new MihomoApiClient(new StubHttpClientFactory(handler), settings);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var probe = api.IsAliveAsync(timeout.Token);
+        using (var connection = await listener.AcceptTcpClientAsync(timeout.Token))
+        {
+            var stream = connection.GetStream();
+            var expected = socks ? new byte[] { 5, 1, 0 } : "OPTIONS * HTTP/1.0\r\n\r\n"u8.ToArray();
+            var request = new byte[expected.Length];
+            await stream.ReadExactlyAsync(request, timeout.Token);
+            Assert.Equal(expected, request);
+            if (replies)
+            {
+                var response = socks ? new byte[] { 5, 0 } : "HTTP/1.0 400 Bad Request\r\n\r\n"u8.ToArray();
+                await stream.WriteAsync(response, timeout.Token);
+            }
+        }
+
+        Assert.Equal(replies, await probe);
+    }
+
+    [Fact]
+    public async Task IsAliveAsync_AuthenticationFailure_IsAliveButNotReady()
+    {
+        using var handler = new UnauthorizedHandler();
+        var api = new MihomoApiClient(new StubHttpClientFactory(handler), new AppSettingsStore());
+        Assert.True(await api.IsAliveAsync());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => api.WaitUntilReadyAsync(CancellationToken.None));
+    }
+
+    private sealed class UnauthorizedHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
     }
 
     private sealed class AlwaysRefusedHandler : System.Net.Http.HttpMessageHandler

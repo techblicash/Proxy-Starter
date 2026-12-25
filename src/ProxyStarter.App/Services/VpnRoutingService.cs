@@ -864,6 +864,15 @@ public static class VpnRoutingService
 
         args.Add($"--protocol={protocolFlag}");
 
+        if (protocolFlag == "array")
+        {
+            // Keep the outer MotionPro tunnel independent of the proxy and let OpenConnect
+            // recover the existing session across idle periods and temporary network loss.
+            args.Add("--no-proxy");
+            args.Add("--force-dpd=30");
+            args.Add("--reconnect-timeout=900");
+        }
+
         if (!string.IsNullOrWhiteSpace(profile.Username))
         {
             args.Add($"--user={profile.Username.Trim()}");

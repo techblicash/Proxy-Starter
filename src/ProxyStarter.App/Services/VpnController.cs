@@ -349,7 +349,7 @@ public sealed class VpnController : IDisposable
             promptText => VpnRoutingService.EvaluateOpenConnectPrompt(promptText, profile, promptState),
             waitForSplitScriptReady: true,
             runtimeMetaFilePath: metaFilePath,
-            onLateRuntimeReady: meta => _ = Task.Run(() => ApplyLateOpenConnectRuntimeMetaAsync(profile, policy.ResolvedGatewayIps, meta)),
+            onLateRuntimeReady: (process, meta) => _ = Task.Run(() => ApplyLateOpenConnectRuntimeMetaAsync(process, policy.ResolvedGatewayIps, meta)),
             cancellationToken).ConfigureAwait(false);
 
         var finalPolicy = BuildOpenConnectRuntimePolicy(profile, policy, runtimeMeta);
@@ -407,15 +407,14 @@ public sealed class VpnController : IDisposable
     }
 
     private async Task ApplyLateOpenConnectRuntimeMetaAsync(
-        VpnProfile profile,
+        Process process,
         IReadOnlyList<string> resolvedGatewayIps,
         VpnRuntimeMetadata runtimeMeta)
     {
         await _gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
         try
         {
-            if (_activeProfile is null
-                || !string.Equals(_activeProfile.Id, profile.Id, StringComparison.OrdinalIgnoreCase))
+            if (_activeProfile is null || !ReferenceEquals(_vpnProcess, process))
             {
                 return;
             }
@@ -539,22 +538,31 @@ public sealed class VpnController : IDisposable
         public bool? BaseScriptFound { get; set; }
     }
 
-    internal async Task StartManagedVpnProcessForTestAsync(
+    internal async Task<Process> StartManagedVpnProcessForTestAsync(
         string executablePath,
         IReadOnlyList<string> arguments,
         string? runtimeMetaFilePath,
         CancellationToken cancellationToken = default)
     {
-        _tempMetaFile = runtimeMetaFilePath;
-        await StartManagedVpnProcessAsync(
-            executablePath,
-            arguments,
-            Array.Empty<string>(),
-            promptResponder: null,
-            waitForSplitScriptReady: !string.IsNullOrWhiteSpace(runtimeMetaFilePath),
-            runtimeMetaFilePath: runtimeMetaFilePath,
-            onLateRuntimeReady: null,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _tempMetaFile = runtimeMetaFilePath;
+            await StartManagedVpnProcessAsync(
+                executablePath,
+                arguments,
+                Array.Empty<string>(),
+                promptResponder: null,
+                waitForSplitScriptReady: !string.IsNullOrWhiteSpace(runtimeMetaFilePath),
+                runtimeMetaFilePath: runtimeMetaFilePath,
+                onLateRuntimeReady: null,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return _vpnProcess!;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     private static void SafeCancel(CancellationTokenSource? cts)
@@ -583,7 +591,7 @@ public sealed class VpnController : IDisposable
         Func<string, OpenConnectPromptDecision>? promptResponder,
         bool waitForSplitScriptReady,
         string? runtimeMetaFilePath,
-        Action<VpnRuntimeMetadata>? onLateRuntimeReady,
+        Action<Process, VpnRuntimeMetadata>? onLateRuntimeReady,
         CancellationToken cancellationToken)
     {
         var keepStdinOpen = promptResponder is not null;
@@ -733,7 +741,7 @@ public sealed class VpnController : IDisposable
                 connectedTcs.TrySetResult(true);
                 if (lateSnapshot is not null)
                 {
-                    onLateRuntimeReady?.Invoke(lateSnapshot);
+                    onLateRuntimeReady?.Invoke(process, lateSnapshot);
                 }
 
                 return true;
@@ -853,11 +861,7 @@ public sealed class VpnController : IDisposable
             {
                 SafeCancel(metaPollCts);
                 exitedTcs.TrySetResult(true);
-                if (ReferenceEquals(_vpnProcess, process))
-                {
-                    EmitLog("WARNING", $"VPN client process exited unexpectedly (code {SafeGetExitCode(process)}).");
-                    _ = Task.Run(() => DisconnectAsync(CancellationToken.None));
-                }
+                _ = Task.Run(() => HandleVpnProcessExitAsync(process));
             }
             catch (Exception ex)
             {
@@ -896,6 +900,9 @@ public sealed class VpnController : IDisposable
             throw new InvalidOperationException($"Failed to start VPN client: {executablePath}");
         }
 
+        // Make the process available to cleanup before any cancellable startup work.
+        _vpnProcess = process;
+        _vpnProcessExitedHandler = onExited;
         _jobObject.TryAssignProcess(process);
 
         if (waitForSplitScriptReady && !string.IsNullOrWhiteSpace(runtimeMetaFilePath))
@@ -1053,9 +1060,6 @@ public sealed class VpnController : IDisposable
             }
         }
 
-        _vpnProcess = process;
-        _vpnProcessExitedHandler = onExited;
-
         // Wait until tunnel script writes runtime metadata/ready marker, exits early, script fails, or grace period completes.
         var graceDelayTask = Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
         await Task.WhenAny(connectedTcs.Task, exitedTcs.Task, scriptErrorTcs.Task, graceDelayTask).ConfigureAwait(false);
@@ -1133,6 +1137,37 @@ public sealed class VpnController : IDisposable
         {
             initialStartupDone = true;
             return SnapshotRuntimeMetaLocked();
+        }
+    }
+
+    internal async Task HandleVpnProcessExitAsync(Process process)
+    {
+        try
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                // A manual reconnect can replace this process while the exit callback is queued,
+                // even when the new tunnel uses the very same profile.
+                if (_disposed || !ReferenceEquals(_vpnProcess, process))
+                {
+                    return;
+                }
+
+                EmitLog("WARNING", $"VPN client process exited unexpectedly (code {SafeGetExitCode(process)}).");
+                await DisconnectCoreInternalAsync(syncProxyCore: true, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.Log(ex, "VpnController: HandleVpnProcessExitAsync");
         }
     }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.IO;
 using System.Linq;
 using System.Net.Http.Headers;
@@ -134,14 +135,64 @@ public sealed class MihomoApiClient
         {
             using var client = CreateClient();
             client.Timeout = TimeSpan.FromSeconds(5);
-            using var response = await client.GetAsync("version", cancellationToken).ConfigureAwait(false);
-            return response.IsSuccessStatusCode;
+            // A response (including an authentication error) proves the API is alive.
+            // Startup readiness still requires a successful, authenticated request.
+            using var response = await client.GetAsync(
+                "version", HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
         catch (Exception ex) when (IsApiFailure(ex))
+        {
+            return await ProbeLocalProxyAsync(_settingsStore.Settings, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> ProbeLocalProxyAsync(AppSettings settings, CancellationToken cancellationToken)
+    {
+        var socksPort = settings.MixedPort > 0 ? settings.MixedPort : settings.SocksPort;
+        var port = socksPort > 0 ? socksPort : settings.HttpPort;
+        if (port <= 0)
+        {
+            return false;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            using var client = new TcpClient();
+            await client.ConnectAsync(System.Net.IPAddress.Loopback, port, timeout.Token).ConfigureAwait(false);
+            var stream = client.GetStream();
+            // Negotiate locally without requesting a destination or relying on external DNS.
+            if (socksPort > 0)
+            {
+                await stream.WriteAsync(new byte[] { 5, 1, 0 }, timeout.Token).ConfigureAwait(false);
+                var reply = new byte[2];
+                await stream.ReadExactlyAsync(reply, timeout.Token).ConfigureAwait(false);
+                return reply[0] == 5;
+            }
+
+            await stream.WriteAsync("OPTIONS * HTTP/1.0\r\n\r\n"u8.ToArray(), timeout.Token).ConfigureAwait(false);
+            var prefix = new byte[5];
+            await stream.ReadExactlyAsync(prefix, timeout.Token).ConfigureAwait(false);
+            return prefix.AsSpan().SequenceEqual("HTTP/"u8);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        // Local resource exhaustion or a blocked loopback socket cannot tell us whether
+        // the core is down. Let the monitor log those errors and discard the failure streak.
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionRefused
+            or SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.TimedOut)
+        {
+            return false;
+        }
+        catch (IOException)
         {
             return false;
         }

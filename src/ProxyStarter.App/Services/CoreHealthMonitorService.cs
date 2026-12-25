@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 namespace ProxyStarter.App.Services;
 
 /// <summary>
-/// Monitors local core API liveness while the proxy core is running and restarts
+/// Monitors the local API and proxy listeners while the proxy core is running and restarts
 /// the core only when the core itself becomes unresponsive (avoiding false restarts
 /// when the machine is offline or an individual upstream node is unreachable).
 /// </summary>
@@ -19,13 +19,13 @@ public sealed class CoreHealthMonitorService : IDisposable
     private readonly CoreController _coreController;
     private readonly MihomoApiClient _apiClient;
     private readonly System.Threading.Timer _timer;
-    private readonly SemaphoreSlim _restartGate = new(1, 1);
     private readonly object _sync = new();
     private CancellationTokenSource? _cts;
     private volatile bool _isRunning;
     private volatile bool _disposed;
     private int _tickInProgress;
     private int _consecutiveFailures;
+    private long _probedVersion;
     private DateTimeOffset _lastCoreRunningChangeAt = DateTimeOffset.MinValue;
     private DateTimeOffset _lastRestartAt = DateTimeOffset.MinValue;
 
@@ -81,7 +81,6 @@ public sealed class CoreHealthMonitorService : IDisposable
         }
 
         _timer.Dispose();
-        _restartGate.Dispose();
     }
 
     private void OnCoreRunningChanged(object? sender, bool isRunning)
@@ -98,7 +97,7 @@ public sealed class CoreHealthMonitorService : IDisposable
         _ = OnTickAsync();
     }
 
-    private async Task OnTickAsync()
+    internal async Task OnTickAsync()
     {
         if (!_isRunning || _disposed || Interlocked.Exchange(ref _tickInProgress, 1) == 1)
         {
@@ -121,27 +120,25 @@ public sealed class CoreHealthMonitorService : IDisposable
 
         try
         {
-            if (!_coreController.IsRunning)
+            var version = _coreController.ConfigurationVersion;
+            if (_probedVersion != version)
+            {
+                _probedVersion = version;
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
+            }
+
+            if (!_coreController.IsRunning || _coreController.IsTransitioning
+                || DateTimeOffset.UtcNow - lastChangeAt < StartupGracePeriod)
             {
                 Interlocked.Exchange(ref _consecutiveFailures, 0);
                 return;
             }
 
-            // Never probe or count failures while Start/Stop/Reload (e.g. VPN coexistence reload) is in progress,
-            // or during the startup grace period right after the core starts.
-            if (_coreController.IsTransitioning || DateTimeOffset.UtcNow - lastChangeAt < StartupGracePeriod)
-            {
-                return;
-            }
-
-            if (await _apiClient.IsAliveAsync(token).ConfigureAwait(false))
+            if (await _apiClient.IsAliveAsync(token).ConfigureAwait(false)
+                || _coreController.IsTransitioning || !_coreController.IsRunning
+                || version != _coreController.ConfigurationVersion)
             {
                 Interlocked.Exchange(ref _consecutiveFailures, 0);
-                return;
-            }
-
-            if (_coreController.IsTransitioning || !_coreController.IsRunning)
-            {
                 return;
             }
 
@@ -156,7 +153,9 @@ public sealed class CoreHealthMonitorService : IDisposable
                 return;
             }
 
-            await RestartCoreAsync(failures, token).ConfigureAwait(false);
+            _lastRestartAt = DateTimeOffset.UtcNow;
+            await _coreController.RestartIfUnresponsiveAsync(version, token).ConfigureAwait(false);
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -166,38 +165,12 @@ public sealed class CoreHealthMonitorService : IDisposable
         }
         catch (Exception ex)
         {
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
             CrashLogger.Log(ex, "CoreHealthMonitorService: Tick");
         }
         finally
         {
             Interlocked.Exchange(ref _tickInProgress, 0);
-        }
-    }
-
-    private async Task RestartCoreAsync(int failures, CancellationToken cancellationToken)
-    {
-        await _restartGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (!_coreController.IsRunning || _coreController.IsTransitioning)
-            {
-                Interlocked.Exchange(ref _consecutiveFailures, 0);
-                return;
-            }
-
-            _lastRestartAt = DateTimeOffset.UtcNow;
-            CrashLogger.Log(
-                new InvalidOperationException($"Core API health check failed {failures} consecutive times; restarting core."),
-                "CoreHealthMonitorService: Restart core");
-
-            await _coreController.StopAsync(cancellationToken).ConfigureAwait(false);
-            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
-            await _coreController.StartAsync(cancellationToken).ConfigureAwait(false);
-            Interlocked.Exchange(ref _consecutiveFailures, 0);
-        }
-        finally
-        {
-            _restartGate.Release();
         }
     }
 }

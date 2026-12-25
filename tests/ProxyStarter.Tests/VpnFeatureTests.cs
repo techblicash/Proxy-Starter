@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using ProxyStarter.App.Helpers;
 using ProxyStarter.App.Models;
 using ProxyStarter.App.Services;
@@ -279,6 +282,9 @@ public sealed class VpnFeatureTests
         var ocArgs = VpnRoutingService.BuildOpenConnectArguments(motionProProfile, mpPolicy, @"C:\temp\split.wsf");
 
         Assert.Contains("--protocol=array", ocArgs);
+        Assert.Contains("--no-proxy", ocArgs);
+        Assert.Contains("--force-dpd=30", ocArgs);
+        Assert.Contains("--reconnect-timeout=900", ocArgs);
         Assert.Contains("--user=alice", ocArgs);
         Assert.Contains("--authgroup=StaffSite", ocArgs);
         Assert.Contains("--passwd-on-stdin", ocArgs);
@@ -671,11 +677,6 @@ public sealed class VpnFeatureTests
     [Fact]
     public async System.Threading.Tasks.Task VpnController_DisconnectAsync_TerminatesManagedProcessWithoutCrashingOnExitedCallback()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         var routingState = new VpnRoutingState();
         var settingsStore = new AppSettingsStore();
         var systemProxyService = new SystemProxyService(routingState);
@@ -705,10 +706,11 @@ public sealed class VpnFeatureTests
 
         try
         {
-            await controller.StartManagedVpnProcessForTestAsync(
-                "powershell.exe",
-                new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedScript },
-                metaFilePath);
+            var executable = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/sh";
+            var args = OperatingSystem.IsWindows()
+                ? new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedScript }
+                : new[] { "-c", "echo \"$1\" > \"$2\"; exec sleep 30", "vpn-test", VpnRoutingService.OpenConnectRuntimeReadyMarker, metaFilePath };
+            await controller.StartManagedVpnProcessForTestAsync(executable, args, metaFilePath);
 
             Assert.True(System.IO.File.Exists(metaFilePath), "Test process should have written runtime metadata file before disconnect.");
 
@@ -728,9 +730,131 @@ public sealed class VpnFeatureTests
         }
     }
 
+    [Fact]
+    public async Task VpnController_DelayedExitFromPreviousSession_DoesNotDisconnectReplacement()
+    {
+        var state = new VpnRoutingState();
+        var settings = new AppSettingsStore();
+        var systemProxy = new SystemProxyService(state);
+        var stub = new StubMihomoProcessService();
+        using var logs = new MihomoLogService(settings, stub);
+        using var core = new CoreController(stub, settings, new ProxyCoreAdapterFactory(null!, null!),
+            systemProxy, new MihomoApiClient(null!, settings));
+        using var vpn = new VpnController(state, core, systemProxy, settings, logs);
+        var executable = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/sh";
+        var args = OperatingSystem.IsWindows()
+            ? new[] { "-NoProfile", "-NonInteractive", "-Command", "Write-Output 'Initialization Sequence Completed'; Start-Sleep 30" }
+            : new[] { "-c", "echo 'Initialization Sequence Completed'; exec sleep 30" };
+
+        var previous = await vpn.StartManagedVpnProcessForTestAsync(executable, args, null);
+        await vpn.DisconnectAsync();
+        var current = await vpn.StartManagedVpnProcessForTestAsync(executable, args, null);
+        var policy = VpnRoutingService.BuildPolicy(new VpnProfile { Server = "vpn.example.com" });
+        state.SetActivePolicy(policy);
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        vpn.ConnectionChanged += (_, profile) =>
+        {
+            if (profile is null)
+            {
+                disconnected.TrySetResult();
+            }
+        };
+
+        await vpn.HandleVpnProcessExitAsync(previous);
+        Assert.False(current.HasExited);
+        Assert.Same(policy, vpn.ActivePolicy);
+        Assert.False(disconnected.Task.IsCompleted);
+
+        // An actual exit of the current process must still remove its routing policy.
+        current.Kill();
+        await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(vpn.ActivePolicy);
+        Assert.Single(vpn.GetRecentLogs(), line => line.Contains("exited unexpectedly", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task CoreHealthMonitor_VpnReloadDuringFourthFailure_DiscardsOldProbes()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var store = new AppSettingsStore();
+            var settings = store.Settings;
+            settings.CoreType = "mihomo";
+            settings.CorePath = Environment.ProcessPath!;
+            settings.ConfigPath = Path.Combine(directory.FullName, "config.yaml");
+            settings.SubscriptionRulesProfileId = string.Empty;
+            settings.TunEnabled = false;
+            settings.MixedPort = settings.HttpPort = settings.SocksPort = 0;
+            using var handler = new ReloadDuringProbeHandler();
+            var api = new MihomoApiClient(handler, store);
+            var state = new VpnRoutingState();
+            var catalog = new ProxyCatalogStore();
+            var subscriptions = new SubscriptionService(handler, new SubscriptionStore(), new SubscriptionParser(),
+                catalog, new SubscriptionCacheStore(store));
+            var writer = new ConfigWriter(catalog, new RulesStore(), new DefaultRulesService(), subscriptions, state);
+            var stub = new StubMihomoProcessService { IsRunning = true };
+            using var core = new CoreController(stub, store,
+                new ProxyCoreAdapterFactory(new MihomoCoreAdapter(writer), null!), new SystemProxyService(state), api);
+            using var monitor = new CoreHealthMonitorService(core, api);
+            monitor.Start();
+            var oldVersion = core.ConfigurationVersion;
+            for (var i = 0; i < 3; i++)
+            {
+                await monitor.OnTickAsync();
+            }
+
+            var pendingProbe = monitor.OnTickAsync();
+            await handler.FourthProbeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            state.SetActivePolicy(VpnRoutingService.BuildPolicy(new VpnProfile { Server = "vpn.example.com" }));
+            await core.ReloadIfRunningAsync();
+            handler.ResumeProbe.TrySetResult();
+            await pendingProbe;
+
+            Assert.NotEqual(oldVersion, core.ConfigurationVersion);
+            await core.RestartIfUnresponsiveAsync(oldVersion, CancellationToken.None);
+            for (var i = 0; i < 3; i++)
+            {
+                await monitor.OnTickAsync();
+            }
+
+            Assert.Equal(7, handler.Probes);
+            Assert.True(core.IsRunning);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private sealed class ReloadDuringProbeHandler : HttpMessageHandler, IHttpClientFactory
+    {
+        public int Probes { get; private set; }
+        public TaskCompletionSource FourthProbeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ResumeProbe { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.Method == HttpMethod.Put)
+            {
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            if (++Probes == 4)
+            {
+                FourthProbeStarted.TrySetResult();
+                await ResumeProbe.Task.WaitAsync(cancellationToken);
+            }
+
+            throw new HttpRequestException("Connection refused");
+        }
+    }
+
     private sealed class StubMihomoProcessService : IMihomoProcessService
     {
-        public bool IsRunning => false;
+        public bool IsRunning { get; set; }
 
         public event EventHandler<string>? LogReceived
         {
@@ -754,6 +878,7 @@ public sealed class VpnFeatureTests
         public System.Threading.Tasks.Task StopAsync(
             System.Threading.CancellationToken cancellationToken = default)
         {
+            IsRunning = false;
             return System.Threading.Tasks.Task.CompletedTask;
         }
 

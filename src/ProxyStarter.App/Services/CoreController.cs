@@ -15,6 +15,8 @@ public sealed class CoreController : IDisposable
     private readonly MihomoApiClient _apiClient;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
+    private long _configurationVersion;
+
     public CoreController(
         IMihomoProcessService processService,
         AppSettingsStore settingsStore,
@@ -32,17 +34,28 @@ public sealed class CoreController : IDisposable
     }
 
     public bool IsRunning => _processService.IsRunning;
+    internal long ConfigurationVersion => Interlocked.Read(ref _configurationVersion);
     public bool IsTransitioning => _gate.CurrentCount == 0;
     public string? ActiveNodeName { get; private set; }
 
     public event EventHandler<bool>? RunningChanged;
 
-    public async Task StartAsync(CancellationToken cancellationToken = default)
+    public Task StartAsync(CancellationToken cancellationToken = default) =>
+        StartOrRestartAsync(null, cancellationToken);
+
+    internal Task RestartIfUnresponsiveAsync(long probedVersion, CancellationToken cancellationToken) =>
+        StartOrRestartAsync(probedVersion, cancellationToken);
+
+    private async Task StartOrRestartAsync(long? probedVersion, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (IsRunning)
+            // Check the probed configuration under the same gate that protects stop/start.
+            // Never restart a new session or undo a user stop based on an old health check.
+            if (probedVersion.HasValue
+                ? !IsRunning || probedVersion.Value != ConfigurationVersion
+                : IsRunning)
             {
                 return;
             }
@@ -58,6 +71,23 @@ public sealed class CoreController : IDisposable
             }
 
             var config = await Task.Run(() => adapter.EnsureConfig(settings), cancellationToken).ConfigureAwait(false);
+            if (probedVersion.HasValue)
+            {
+                if (!IsRunning || probedVersion.Value != ConfigurationVersion
+                    || !System.IO.File.Exists(ProxyCorePath.ResolveExecutable(settings.CorePath)))
+                {
+                    return;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                CrashLogger.Log(new InvalidOperationException("Core API and local proxy failed repeated health checks."),
+                    "CoreHealthMonitorService: Restart core");
+                // Once committed, finish the restart even if monitoring is stopped in the meantime.
+                cancellationToken = CancellationToken.None;
+                await _processService.StopAsync(cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+
             await StartPreparedAsync(adapter, settings, config, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -239,6 +269,7 @@ public sealed class CoreController : IDisposable
     private async Task ApplyPreparedAsync(
         IProxyCoreAdapter adapter, AppSettings settings, (string Path, string? NodeName) config, CancellationToken cancellationToken)
     {
+        Interlocked.Increment(ref _configurationVersion);
         if (IsRunning && adapter.SupportsConfigReload)
         {
             await _apiClient.ReloadConfigAsync(config.Path, cancellationToken).ConfigureAwait(false);
@@ -309,6 +340,7 @@ public sealed class CoreController : IDisposable
 
     private void OnProcessRunningChanged(object? sender, bool isRunning)
     {
+        Interlocked.Increment(ref _configurationVersion);
         if (!isRunning)
         {
             _systemProxyService.Restore();
